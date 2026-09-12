@@ -89,4 +89,17 @@
 #define STOP_DUMMY_STREAMING 244
 #define ESP_STOP_COMMAND 245
 
+/* Data save medium types */
+typedef enum {
+  NONE = 0,
+  BLE = 1,
+  WIFI = 2,
+  SD = 3,
+  SD_AND_BLE = 4,
+} data_save_medium;
+
+/* Defined in main.c, set once at startup by the SET_BOARD_CONFIG handler
+ * (command_dispatcher.c) after the GUI's first post-connection command. */
+extern data_save_medium communication_medium;
+
 #endif // CONNECTIVITY_COMMANDS_H

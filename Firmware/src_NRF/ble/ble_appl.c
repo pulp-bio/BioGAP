@@ -191,11 +191,18 @@ void add_data_to_send_buffer(uint8_t *data, uint16_t size) {
 }
 
 
-#ifndef CONFIG_WI_FI
+/* Unconditional regardless of CONFIG_WI_FI: BLE must always be listening,
+ * since communication_medium (the GUI's transport choice) is now a runtime
+ * decision, not a build-time one -- the very first command that sets it
+ * (SET_BOARD_CONFIG) can only arrive over BLE, and communication_medium can
+ * still resolve to BLE even in a build where CONFIG_WI_FI=y. Previously
+ * gated on #ifndef CONFIG_WI_FI, back when that flag meant "this build only
+ * ever uses WiFi/SD", not "this build's WiFi/SD code is available for the
+ * GUI to pick at runtime". */
+
 /* BLE Send Thread Definition */
 K_THREAD_DEFINE(ble_send_tid, BLE_SEND_STACK_SIZE, ble_send_thread, NULL, NULL, NULL, BLE_SEND_PRIORITY, 0, 0);
 
 /* BLE Receive Thread Definition */
 K_THREAD_DEFINE(ble_receive_tid, BLE_RECEIVE_STACK_SIZE, process_received_data_thread, NULL, NULL, NULL,
                 BLE_RECEIVE_PRIORITY, 0, 0);
-#endif

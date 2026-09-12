@@ -37,6 +37,7 @@
 
 #include "sensors/imu/imu_appl.h"
 #include "ble/ble_appl.h"
+#include "core/command_dispatcher.h"
 #include "sensors/imu/lsm6dsv16bx_sensor.h"
 #if defined(CONFIG_WI_FI)
 #include "wifi_sd_shield/wifi_sd_shield_appl.h"
@@ -150,12 +151,8 @@ static void imu_packet_add_sample(const int16_t accel[3], const int16_t gyro[3])
     /* Add trailer */
     imu_tx_buf[imu_buf_idx++] = IMU_DATA_TRAILER;
 
-    /* Send packet via BLE or WiFi/SD shield queue */
-#if defined(CONFIG_WI_FI)
-    add_data_to_esp_send_buffer(imu_tx_buf, IMU_PCKT_SIZE);
-#else
-    add_data_to_send_buffer(imu_tx_buf, IMU_PCKT_SIZE);
-#endif
+    /* Send packet via whichever transport(s) the GUI selected */
+    dispatch_stream_data(imu_tx_buf, IMU_PCKT_SIZE);
 
     /* Reset for next packet */
     imu_packet_init();

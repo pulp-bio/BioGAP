@@ -1,0 +1,134 @@
+/*
+ * ----------------------------------------------------------------------
+ *
+ * File: sd_card_appl.h
+ *
+ * Last edited: 10.09.2026
+ *
+ * Copyright (C) 2026, ETH Zurich
+ *
+ * Authors:
+ * - Giusy Spacone (gspacone@iis.ee.ethz.ch), ETH Zurich
+ *
+ * ----------------------------------------------------------------------
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the License); you may
+ * not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an AS IS BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @file sd_card_appl.h
+ * @brief SD Card Application Interface
+ */
+
+#ifndef SD_CARD_APPL_H
+#define SD_CARD_APPL_H
+
+#include "sd_card_functions.h"
+#include <zephyr/kernel.h>
+
+/* Define stack sizes and priorities */
+/* 4096, not 2048: this thread's sd_flush_buffer() calls fs_write() (FAT
+ * filesystem writes, same call depth as fs_mount()) under
+ * CONFIG_DEBUG_OPTIMIZATIONS=y, which generates noticeably larger stack
+ * frames per call than an optimized build -- matches the margin given to
+ * the main thread for the same reason (see prj.conf's CONFIG_MAIN_STACK_SIZE
+ * / CONFIG_HW_STACK_PROTECTION comments). */
+#define SD_CARD_THREAD_SIZE 4096
+#define SD_CARD_THREAD_PRIORITY 5    // same priority as BLE send thread
+#define SD_PCKT_MAX_SIZE 850         // Maximum size of a packet (WULPUS is the largest)
+#define SD_WRITE_BUFFER_SIZE 4096    // Accumulation buffer flushed to fs_write() once full
+
+/* Not yet profiled against real fs_write() latency -- start generous and
+ * watch queue_high_water in sd_card_appl.c's periodic "SD write stats" log
+ * under real multi-sensor load, then size this down once the actual worst
+ * case (write stall vs. combined producer rate) is known. */
+#define SD_SEND_QUEUE_SIZE 64
+
+/**
+ * @brief SD packet structure for variable-size packet support
+ *
+ * Allows receiving packets of different sizes through the same queue (different sensors).
+ */
+typedef struct {
+  uint16_t size;                              // Actual size of data in this packet
+  uint8_t data[SD_PCKT_MAX_SIZE];              // Packet data buffer
+} sd_packet_t;
+
+/**
+ * @brief Runtime shield/transport selection: SD-direct vs. WiFi/SD relay.
+*/
+extern bool sd_shield_active;
+
+/** @brief Placeholder setter for future BIOGUI-driven runtime shield selection. Unused for now. */
+void sd_shield_set_active(bool active);
+
+/**
+ * @brief Queue a data/response packet for the direct-to-SD-card write path.
+ *
+ * Copies data into the queue (unlike a naive pointer-enqueue, this is safe
+ * to call with a stack-local buffer, including from ISR context -- same
+ * contract as add_data_to_send_buffer()/add_data_to_esp_send_buffer()).
+ * Silently no-ops if communication_medium isn't SD/SD_AND_BLE or no session
+ * is currently open; drops with a rate-limited warning if size exceeds
+ * SD_PCKT_MAX_SIZE or the queue is full.
+ *
+ * @param data Packet bytes.
+ * @param size Number of bytes in data.
+ */
+void sd_card_queue_data(uint8_t *data, uint16_t size);
+
+/**
+ * @brief Open a new session file (session_file_name, pre-computed by
+ * sd_card_init() or the previous sd_card_session_stop()) and start
+ * accepting data for it. Idempotent -- a no-op if a session is already
+ * open. Normally called via sd_card_stream_started(), not directly.
+ *
+ * @return 0 on success, negative errno on failure.
+ */
+int sd_card_session_start(void);
+
+/**
+ * @brief Flush whatever's still buffered (including anything left in the
+ * queue), close the session file, and pre-compute the next session's
+ * filename so it's ready for the next sd_card_session_start(). Idempotent
+ * -- a no-op if no session is open. Blocks (bounded, 2s) until the write
+ * thread confirms the flush is done. Normally called via
+ * sd_card_stream_stopped(), not directly.
+ */
+void sd_card_session_stop(void);
+
+#if defined(CONFIG_NRF_SD)
+/**
+ * @brief Call from every streaming command's START handler, before the
+ * sensor itself starts producing data -- regardless of communication_medium
+ * (this no-ops unless SD/SD_AND_BLE is the active choice). Opens a session
+ * file the first time any stream becomes active; a no-op for every
+ * additional concurrent stream after the first.
+ */
+void sd_card_stream_started(void);
+
+/**
+ * @brief Call from every streaming command's STOP handler, after the
+ * sensor itself has stopped producing data. Closes/flushes the session
+ * file once the last concurrently-active stream stops.
+ */
+void sd_card_stream_stopped(void);
+#else
+/* No-op stubs so call sites in command_dispatcher.c don't need their own
+ * #if defined(CONFIG_NRF_SD) guards. */
+static inline void sd_card_stream_started(void) {}
+static inline void sd_card_stream_stopped(void) {}
+#endif
+
+#endif // SD_CARD_APPL_H

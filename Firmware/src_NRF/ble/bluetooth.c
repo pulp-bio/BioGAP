@@ -557,7 +557,8 @@ bool ble_is_connected(void) {
  * Thread Definition
  *============================================================================*/
 
-#ifndef CONFIG_WI_FI
+/* Unconditional regardless of CONFIG_WI_FI -- see ble_appl.c's ble_send_tid/
+ * ble_receive_tid for the reasoning (communication_medium is now a runtime
+ * choice, not a build-time one). */
 K_THREAD_DEFINE(ble_write_thread_id, CONFIG_BT_NUS_THREAD_STACK_SIZE, ble_write_thread, NULL, NULL, NULL,
                 PRIORITY_BLE_THREAD, 0, 0);
-#endif

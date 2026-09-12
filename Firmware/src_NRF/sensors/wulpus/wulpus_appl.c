@@ -54,6 +54,7 @@
 #include "wifi_sd_shield/wifi_sd_shield_appl.h"
 #include "ble/ble_appl.h"
 #include "bsp/pwr_bsp.h"
+#include "core/command_dispatcher.h"
 
 #include <nrfx_spim.h>
 #include <zephyr/device.h>
@@ -335,8 +336,6 @@ K_THREAD_DEFINE(wulpus_spi_tid, WULPUS_SPI_STACK_SIZE,
  * 211 bytes matches EEG_PCKT_SIZE so the biogui can use a single
  * packetSize=211 for both WULPUS and EEG/EMG on the same stream.
  *============================================================================*/
-#define WULPUS_BLE_STACK_SIZE  2048
-#define WULPUS_BLE_PRIORITY    5
 /** Standardized BLE packet size – must equal EEG_PCKT_SIZE (211). */
 #define WULPUS_BLE_PKT_SIZE  (WULPUS_BYTES_PER_XFER + 1U + 9U)
 
@@ -355,119 +354,14 @@ K_THREAD_DEFINE(wulpus_spi_tid, WULPUS_SPI_STACK_SIZE,
 #define WULPUS_SPI_OFF       7U
 
 bool wulpus_cfg_sent = false;  // Global variable to track if the WULPUS config has been sent
-static void wulpus_ble_thread(void *a, void *b, void *c)
-{
-    ARG_UNUSED(a); ARG_UNUSED(b); ARG_UNUSED(c);
 
-    //LOG_INF("WULPUS BLE thread started");
-
-    uint8_t ble_packet[WULPUS_BLE_PKT_SIZE];
-    /* Zero once. The header [0], metadata [1..6] and SPI payload [7..207] are
-     * rewritten per chunk/frame below; the reserved bytes [208..210] stay zero. */
-    memset(ble_packet, 0, WULPUS_BLE_PKT_SIZE);
-
-    while (1) {
-        k_sem_take(&wulpus_ble_ready_sem, K_FOREVER);
-
-        //LOG_INF("WULPUS BLE ready, processing frames");
-        while (current_buffer != buffer_counter) {
-            int base = current_buffer * WULPUS_NUMBER_OF_XFERS;
-
-            /* Per-frame metadata at the front of every chunk (mirrored), matching
-             * the ExG/MIC/PPG layout: counter (u16 LE) + microsecond timestamp
-             * (u32 LE). These persist across the four sends because memcpy below
-             * only rewrites the SPI payload region [7:208] and the header [0].
-             * The timestamp was captured at frame acquisition (SPI thread). */
-            uint32_t ts_us = m_frame_ts[current_buffer];
-            ble_packet[WULPUS_META_CNT_OFF]     = (uint8_t)(wulpus_frame_counter);
-            ble_packet[WULPUS_META_CNT_OFF + 1] = (uint8_t)(wulpus_frame_counter >> 8);
-            //LOG_INF("WULPUS frame %d, timestamp %u us", wulpus_frame_counter, ts_us);
-            ble_packet[WULPUS_META_TS_OFF]      = (uint8_t)(ts_us);
-            ble_packet[WULPUS_META_TS_OFF + 1]  = (uint8_t)(ts_us >> 8);
-            ble_packet[WULPUS_META_TS_OFF + 2]  = (uint8_t)(ts_us >> 16);
-            ble_packet[WULPUS_META_TS_OFF + 3]  = (uint8_t)(ts_us >> 24);
-            wulpus_frame_counter++;
-
-            ble_packet[0] = WULPUS_BLE_HDR_XFER_0;
-            memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 0].buffer, WULPUS_BYTES_PER_XFER);
-
-            #if defined(CONFIG_WI_FI)
-                if (wulpus_cfg_sent) {
-                LOG_INF("Sending WULPUS frame %d to ESP", wulpus_frame_counter - 1);
-                add_data_to_esp_send_buffer(ble_packet, WULPUS_BLE_PKT_SIZE);
-                }
-            #else
-
-                            
-                uint8_t tx_id_sent = ble_packet[8];
-                uint16_t wulpus_msp_acq_nr =((uint16_t)ble_packet[10] << 8) |(uint16_t)ble_packet[9];
-
-                //LOG_INF("Skip sending first chunk via ble, tx_id: %d, acq_nr: %d", tx_id_sent, wulpus_msp_acq_nr);
-
-                add_data_to_send_buffer(ble_packet, WULPUS_BLE_PKT_SIZE);
-            #endif
-
-            
-
-            ble_packet[0] = WULPUS_BLE_HDR_XFER_1;
-            memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 1].buffer, WULPUS_BYTES_PER_XFER);
-
-            #if defined(CONFIG_WI_FI)
-                if (wulpus_cfg_sent) {
-                    add_data_to_esp_send_buffer(ble_packet, WULPUS_BLE_PKT_SIZE);
-                }
-            #else
-                add_data_to_send_buffer(ble_packet, WULPUS_BLE_PKT_SIZE);
-            #endif
-
-            ble_packet[0] = WULPUS_BLE_HDR_XFER_2;
-            memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 2].buffer, WULPUS_BYTES_PER_XFER);
-
-            #if defined(CONFIG_WI_FI)
-                if (wulpus_cfg_sent) {
-                    add_data_to_esp_send_buffer(ble_packet, WULPUS_BLE_PKT_SIZE);
-                }
-            #else
-                add_data_to_send_buffer(ble_packet, WULPUS_BLE_PKT_SIZE);
-            #endif
-
-
-            ble_packet[0] = WULPUS_BLE_HDR_XFER_3;
-            memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 3].buffer, WULPUS_BYTES_PER_XFER);
-
-            #if defined(CONFIG_WI_FI)
-                if (wulpus_cfg_sent) {
-                    add_data_to_esp_send_buffer(ble_packet, WULPUS_BLE_PKT_SIZE);
-                }
-            #else
-                add_data_to_send_buffer(ble_packet, WULPUS_BLE_PKT_SIZE);
-            #endif
-
-
-            buffer_content--;
-            current_buffer++;
-            if (current_buffer == WULPUS_MAX_FRAMES) {
-                current_buffer = 0;
-            }
-        }
-    }
-}
-
-
-/*==============================================================================
- * ESP forwarding thread
- *
- * Collects the samples received from the MSP and builds a full US scan.
- * 
- *
- *============================================================================*/
-
- 
 /* esp_packet[WULPUS_ESP_PACKET_SIZE] (814 bytes) here plus
  * add_data_to_esp_send_buffer()'s own esp_packet_t local (ESP_PCKT_MAX_SIZE=850,
  * ~852 bytes) add up to ~1666 bytes in just these two frames -- same
  * ESP_PCKT_MAX_SIZE-driven stack pressure fixed for the SPI NRF-ESP
- * sender/receiver threads, missed here. */
+ * sender/receiver threads, missed here. Kept as the merged thread's stack
+ * size below (see wulpus_forward_thread) since it now needs headroom for
+ * both packet buffers, not just this one. */
 #define WULPUS_ESP_STACK_SIZE  4096
 #define WULPUS_ESP_PRIORITY    5
 
@@ -483,69 +377,102 @@ static void wulpus_ble_thread(void *a, void *b, void *c)
 #define WULPUS_ESP_PACKET_SIZE  (4 * WULPUS_BYTES_PER_XFER + 1U + 1U + 2U + 4U +3U)
 #define WULPUS_FULL_HEADER   0XCC
 #define WULPUS_FULL_TAILER   0xDD
-static void wulpus_esp_thread(void *a, void *b, void *c)
+
+/**
+ * @brief Forward US frames to whichever transport(s) the GUI selected.
+ *
+ * Replaces two former threads (wulpus_ble_thread / wulpus_esp_thread) that
+ * used to be mutually exclusive at build time via #if CONFIG_WI_FI -- one
+ * sent 4 separate 211-byte packets per frame (legacy dongle protocol), the
+ * other one combined 815-byte packet per frame (ESP relay format). Both
+ * blocked on the same wulpus_ble_ready_sem; simply starting both threads
+ * would have had them race for the same wake-up (a k_sem_give only wakes
+ * ONE waiter), silently splitting frames at random between the two paths
+ * instead of routing every frame to whichever transport is actually
+ * selected. One thread, one semaphore wait, and the choice of packet
+ * format happens per-frame based on communication_medium instead.
+ */
+static void wulpus_forward_thread(void *a, void *b, void *c)
 {
     ARG_UNUSED(a); ARG_UNUSED(b); ARG_UNUSED(c);
 
-    LOG_INF("WULPUS ESP thread started");
-      
-    bool first_chunck = true; 
-    uint8_t esp_packet[WULPUS_ESP_PACKET_SIZE];
+    uint8_t ble_packet[WULPUS_BLE_PKT_SIZE];
     /* Zero once. The header [0], metadata [1..6] and SPI payload [7..207] are
      * rewritten per chunk/frame below; the reserved bytes [208..210] stay zero. */
+    memset(ble_packet, 0, WULPUS_BLE_PKT_SIZE);
+
+#if defined(CONFIG_WI_FI)
+    uint8_t esp_packet[WULPUS_ESP_PACKET_SIZE];
+    /* Zero once. The header [0], metadata [1..6] and SPI payload [7..811] are
+     * rewritten per frame below; the reserved bytes [811..814] stay zero. */
     memset(esp_packet, 0, WULPUS_ESP_PACKET_SIZE);
+#endif
 
     while (1) {
-        
-        // Receive a chunck of US data from the MSP
         k_sem_take(&wulpus_ble_ready_sem, K_FOREVER);
-        //LOG_INF("rcv WULPUS BLE ready, processing frames");
+
         while (current_buffer != buffer_counter) {
             int base = current_buffer * WULPUS_NUMBER_OF_XFERS;
 
-            /* Per-frame metadata at the front of every chunk (mirrored), matching
-             * the ExG/MIC/PPG layout: counter (u16 LE) + microsecond timestamp
-             * (u32 LE). These persist across the four sends because memcpy below
-             * only rewrites the SPI payload region [7:208] and the header [0].
-             * The timestamp was captured at frame acquisition (SPI thread). */
-
-            uint16_t off = WULPUS_SPI_OFF;
-            esp_packet[0] = WULPUS_FULL_HEADER;
-            // take the counter and timestamp at the first SPI chunk of the frame
+            /* Per-frame metadata shared by both packet formats: counter (u16 LE)
+             * + microsecond timestamp (u32 LE), captured once per frame so both
+             * formats report the same frame number and timestamp. The timestamp
+             * was captured at frame acquisition (SPI thread). */
+            uint16_t frame_no = (uint16_t)wulpus_frame_counter;
             uint32_t ts_us = m_frame_ts[current_buffer];
-            esp_packet[WULPUS_META_CNT_OFF]     = (uint8_t)(wulpus_frame_counter);
-            esp_packet[WULPUS_META_CNT_OFF + 1] = (uint8_t)(wulpus_frame_counter >> 8);
-            //LOG_INF("WULPUS frame %d, timestamp %u us", wulpus_frame_counter, ts_us);
-            esp_packet[WULPUS_META_TS_OFF]      = (uint8_t)(ts_us);
-            esp_packet[WULPUS_META_TS_OFF + 1]  = (uint8_t)(ts_us >> 8);
-            esp_packet[WULPUS_META_TS_OFF + 2]  = (uint8_t)(ts_us >> 16);
-            esp_packet[WULPUS_META_TS_OFF + 3]  = (uint8_t)(ts_us >> 24);
             wulpus_frame_counter++;
-            // Copy the MSP payload 
-            memcpy(&esp_packet[WULPUS_SPI_OFF], m_rx_buf[base + 0].buffer, WULPUS_BYTES_PER_XFER);
-            first_chunck = false;
-            off += WULPUS_BYTES_PER_XFER;
 
-            // read the rest
-            for (int i = 1; i < WULPUS_NUMBER_OF_XFERS; i++) {
-                memcpy(&esp_packet[off], m_rx_buf[base + i].buffer, WULPUS_BYTES_PER_XFER);
-                off += WULPUS_BYTES_PER_XFER;
+            if (communication_medium != WIFI) {
+                /* Legacy 4x211-byte-chunk format, matching the existing WULPUS
+                 * receiver dongle protocol (BLE, SD, SD_AND_BLE). */
+                ble_packet[WULPUS_META_CNT_OFF]     = (uint8_t)(frame_no);
+                ble_packet[WULPUS_META_CNT_OFF + 1] = (uint8_t)(frame_no >> 8);
+                ble_packet[WULPUS_META_TS_OFF]      = (uint8_t)(ts_us);
+                ble_packet[WULPUS_META_TS_OFF + 1]  = (uint8_t)(ts_us >> 8);
+                ble_packet[WULPUS_META_TS_OFF + 2]  = (uint8_t)(ts_us >> 16);
+                ble_packet[WULPUS_META_TS_OFF + 3]  = (uint8_t)(ts_us >> 24);
+
+                ble_packet[0] = WULPUS_BLE_HDR_XFER_0;
+                memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 0].buffer, WULPUS_BYTES_PER_XFER);
+                dispatch_stream_data(ble_packet, WULPUS_BLE_PKT_SIZE);
+
+                ble_packet[0] = WULPUS_BLE_HDR_XFER_1;
+                memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 1].buffer, WULPUS_BYTES_PER_XFER);
+                dispatch_stream_data(ble_packet, WULPUS_BLE_PKT_SIZE);
+
+                ble_packet[0] = WULPUS_BLE_HDR_XFER_2;
+                memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 2].buffer, WULPUS_BYTES_PER_XFER);
+                dispatch_stream_data(ble_packet, WULPUS_BLE_PKT_SIZE);
+
+                ble_packet[0] = WULPUS_BLE_HDR_XFER_3;
+                memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 3].buffer, WULPUS_BYTES_PER_XFER);
+                dispatch_stream_data(ble_packet, WULPUS_BLE_PKT_SIZE);
             }
-            esp_packet[WULPUS_ESP_PACKET_SIZE - 1] = WULPUS_FULL_TAILER;
+#if defined(CONFIG_WI_FI)
+            else if (wulpus_cfg_sent) {
+                /* Combined single-packet format for the ESP relay (WIFI only). */
+                esp_packet[0] = WULPUS_FULL_HEADER;
+                esp_packet[WULPUS_META_CNT_OFF]     = (uint8_t)(frame_no);
+                esp_packet[WULPUS_META_CNT_OFF + 1] = (uint8_t)(frame_no >> 8);
+                esp_packet[WULPUS_META_TS_OFF]      = (uint8_t)(ts_us);
+                esp_packet[WULPUS_META_TS_OFF + 1]  = (uint8_t)(ts_us >> 8);
+                esp_packet[WULPUS_META_TS_OFF + 2]  = (uint8_t)(ts_us >> 16);
+                esp_packet[WULPUS_META_TS_OFF + 3]  = (uint8_t)(ts_us >> 24);
 
+                uint16_t off = WULPUS_SPI_OFF;
+                for (int i = 0; i < WULPUS_NUMBER_OF_XFERS; i++) {
+                    memcpy(&esp_packet[off], m_rx_buf[base + i].buffer, WULPUS_BYTES_PER_XFER);
+                    off += WULPUS_BYTES_PER_XFER;
+                }
+                esp_packet[WULPUS_ESP_PACKET_SIZE - 1] = WULPUS_FULL_TAILER;
 
-            if (wulpus_cfg_sent) {
-                
                 uint8_t tx_id_sent = esp_packet[8];
-                uint16_t wulpus_msp_acq_nr =
-                ((uint16_t)esp_packet[10] << 8) |
-                (uint16_t)esp_packet[9];
-
+                uint16_t wulpus_msp_acq_nr = ((uint16_t)esp_packet[10] << 8) | (uint16_t)esp_packet[9];
                 LOG_INF("Sending WULPUS frame %d to ESP, header: 0x%02X, tailer: 0x%02X, acq_nr: %d, tx_id: %d",
-                wulpus_frame_counter - 1, esp_packet[0], esp_packet[WULPUS_ESP_PACKET_SIZE - 1], wulpus_msp_acq_nr, tx_id_sent);
-                // commented here to check if the prolem is somwhere else on the chain
+                        frame_no, esp_packet[0], esp_packet[WULPUS_ESP_PACKET_SIZE - 1], wulpus_msp_acq_nr, tx_id_sent);
                 add_data_to_esp_send_buffer(esp_packet, WULPUS_ESP_PACKET_SIZE);
             }
+#endif
 
             buffer_content--;
             current_buffer++;
@@ -556,20 +483,9 @@ static void wulpus_esp_thread(void *a, void *b, void *c)
     }
 }
 
-
-/* BLE thread started if BLE is enabled*/
-#if defined CONFIG_WI_FI
-    /* Send to ESP thread started if WiFi - SD card is enabled */
-    K_THREAD_DEFINE(wulpus_esp_tid, WULPUS_ESP_STACK_SIZE,
-                    wulpus_esp_thread, NULL, NULL, NULL,
-                    WULPUS_ESP_PRIORITY, 0, 0);
-
-#else
-    K_THREAD_DEFINE(wulpus_ble_tid, WULPUS_BLE_STACK_SIZE,
-                    wulpus_ble_thread, NULL, NULL, NULL,
-                    WULPUS_BLE_PRIORITY, 0, 0);
-
-#endif
+K_THREAD_DEFINE(wulpus_forward_tid, WULPUS_ESP_STACK_SIZE,
+                wulpus_forward_thread, NULL, NULL, NULL,
+                WULPUS_ESP_PRIORITY, 0, 0);
 
 /*==============================================================================
  * Public API

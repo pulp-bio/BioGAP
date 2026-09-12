@@ -1,0 +1,265 @@
+/*
+ * ----------------------------------------------------------------------
+ *
+ * File: sd_card_appl.c
+ *
+ * Last edited: 10.09.2026
+ *
+ * Copyright (C) 2026, ETH Zurich
+ *
+ * Authors:
+ * - Giusy Spacone (gspacone@iis.ee.ethz.ch), ETH Zurich
+ *
+ * ----------------------------------------------------------------------
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the License); you may
+ * not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an AS IS BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/**
+ * @file sd_card_appl.c
+ * @brief SD Card Application Interface
+ *
+ * Runtime shield-selection state, the streaming write queue/thread, and the
+ * per-recording-session file lifecycle for the SD-direct-vs-WiFi/SD-relay
+ * choice. See sd_card_appl.h for the rationale.
+ */
+
+#include "sd_card_appl.h"
+#include "core/connectivity_commands.h"
+#include <string.h>
+
+LOG_MODULE_REGISTER(sd_card_appl, LOG_LEVEL_INF);
+
+static uint8_t sd_buffer[SD_WRITE_BUFFER_SIZE];
+static size_t sd_buffer_pos;
+
+/* Hardcoded to the compile-time choice for now -- see sd_card_appl.h. */
+bool sd_shield_active = IS_ENABLED(CONFIG_NRF_SD);
+K_MSGQ_DEFINE(sd_send_msgq, sizeof(sd_packet_t), SD_SEND_QUEUE_SIZE, 4);
+
+/* Session-stop handshake with the write thread: sd_card_session_stop()
+ * gives sd_flush_request_sem and waits (bounded) on sd_flush_done_sem, so
+ * the thread that actually owns session_file/sd_buffer is the only one
+ * that ever touches them, even though the stop request comes from whatever
+ * thread is running handle_connectivity_command(). */
+K_SEM_DEFINE(sd_flush_request_sem, 0, 1);
+K_SEM_DEFINE(sd_flush_done_sem, 0, 1);
+
+/* How many streaming commands are concurrently active. The session file
+ * opens when this goes 0->1 and closes when it goes 1->0, so e.g.
+ * EEG+MIC+IMU all streaming together doesn't open/close a file per sensor. */
+static int sd_active_stream_count = 0;
+
+/* Diagnostic: fs_write() latency and queue occupancy -- same rate-limited
+ * cumulative-stats idiom used for the ESP-side SD write investigation
+ * earlier this session. Watch queue_high_water here under real multi-sensor
+ * load to size SD_SEND_QUEUE_SIZE for real instead of guessing. */
+#define SD_STATS_LOG_EVERY_N 20
+static uint32_t sd_write_count = 0;
+static uint64_t sd_write_sum_us = 0;
+static uint32_t sd_write_max_us = 0;
+static uint32_t sd_queue_high_water = 0;
+static uint32_t sd_queue_drop_count = 0;
+
+void sd_shield_set_active(bool active) {
+  /* TODO(biogui-shield-select): unused until a BLE command handler for
+   * BIOGUI's future shield-selection widget calls this. */
+  sd_shield_active = active;
+}
+
+void sd_card_queue_data(uint8_t *data, uint16_t size) {
+  if (communication_medium != SD && communication_medium != SD_AND_BLE) {
+    return;
+  }
+  if (!session_file_open) {
+    return;
+  }
+  if (size > SD_PCKT_MAX_SIZE) {
+    LOG_ERR("sd_card_queue_data(): size %u exceeds max %u, dropping", size, SD_PCKT_MAX_SIZE);
+    return;
+  }
+
+  /* Copy now: data often points at a caller's stack-local buffer (e.g.
+   * ads_spi_data.c calls this from the ADS SPI-completion ISR) that will be
+   * reused on the very next call -- queueing the pointer itself instead of
+   * a copy would hand the write thread a dangling/stale view of it. */
+  sd_packet_t packet;
+  packet.size = size;
+  memcpy(packet.data, data, size);
+
+  uint32_t used = k_msgq_num_used_get(&sd_send_msgq);
+  if (used > sd_queue_high_water) {
+    sd_queue_high_water = used;
+  }
+
+  int ret = k_msgq_put(&sd_send_msgq, &packet, K_NO_WAIT);
+  if (ret != 0) {
+    sd_queue_drop_count++;
+    if (sd_queue_drop_count % 50 == 1) {
+      LOG_WRN("sd_card_queue_data(): queue full, dropped packet (total drops=%u)", sd_queue_drop_count);
+    }
+  }
+}
+
+/* Writes out whatever's currently in sd_buffer (if anything) and resets it.
+ * Only ever called from sd_card_write_thread() -- session_file/sd_buffer
+ * are single-owner, no locking needed. */
+static void sd_flush_buffer(void) {
+  if (sd_buffer_pos == 0) {
+    return;
+  }
+
+  uint32_t start_cycle = k_cycle_get_32();
+  int ret = fs_write(&session_file, sd_buffer, sd_buffer_pos);
+  uint32_t write_us = k_cyc_to_us_floor32(k_cycle_get_32() - start_cycle);
+
+  sd_write_count++;
+  sd_write_sum_us += write_us;
+  if (write_us > sd_write_max_us) {
+    sd_write_max_us = write_us;
+  }
+  if (ret < 0) {
+    LOG_ERR("fs_write failed: %d", ret);
+  }
+  if (sd_write_count % SD_STATS_LOG_EVERY_N == 0) {
+    LOG_INF("SD write stats over %u writes: avg=%uus max=%uus queue_high_water=%u/%u drops=%u",
+            sd_write_count, (unsigned)(sd_write_sum_us / sd_write_count), sd_write_max_us,
+            sd_queue_high_water, SD_SEND_QUEUE_SIZE, sd_queue_drop_count);
+  }
+
+  sd_buffer_pos = 0;
+}
+
+/* Copies one packet into sd_buffer, flushing first if it wouldn't fit. */
+static void sd_accumulate(const sd_packet_t *packet) {
+  if (sd_buffer_pos + packet->size > sizeof(sd_buffer)) {
+    sd_flush_buffer();
+  }
+  memcpy(&sd_buffer[sd_buffer_pos], packet->data, packet->size);
+  sd_buffer_pos += packet->size;
+
+  if (sd_buffer_pos >= sizeof(sd_buffer)) {
+    sd_flush_buffer();
+  }
+}
+
+
+static void sd_card_write_thread(void *arg1, void *arg2, void *arg3) {
+  ARG_UNUSED(arg1);
+  ARG_UNUSED(arg2);
+  ARG_UNUSED(arg3);
+
+  LOG_INF("SD card write thread started");
+  /* Wait for sd_card_init() to confirm the card is mounted (main.c). */
+  k_sem_take(&sd_card_start_sem, K_FOREVER);
+
+  while (1) {
+    sd_packet_t sd_packet;
+    /* Bounded wait, not K_FOREVER: the flush-request check below still has
+     * to run promptly even when no new packet has arrived. */
+    int ret = k_msgq_get(&sd_send_msgq, &sd_packet, K_MSEC(20));
+    if (ret == 0 && session_file_open) {
+      sd_accumulate(&sd_packet);
+    }
+
+    if (k_sem_take(&sd_flush_request_sem, K_NO_WAIT) == 0) {
+      /* Drain whatever's still queued before closing -- packets enqueued
+       * right before the stream stopped must not be lost. */
+      sd_packet_t remaining;
+      while (k_msgq_get(&sd_send_msgq, &remaining, K_NO_WAIT) == 0) {
+        sd_accumulate(&remaining);
+      }
+      sd_flush_buffer();
+
+      fs_close(&session_file);
+      session_file_open = false;
+      LOG_INF("SD session closed: %s", session_file_name);
+
+      int fret = sd_card_get_next_session_file(session_file_name, sizeof(session_file_name));
+      if (fret != 0) {
+        LOG_ERR("Failed to pre-compute next session filename: %d", fret);
+      }
+
+      k_sem_give(&sd_flush_done_sem);
+    }
+  }
+}
+
+K_THREAD_DEFINE(sd_card_thread_id, SD_CARD_THREAD_SIZE, sd_card_write_thread, NULL, NULL, NULL, SD_CARD_THREAD_PRIORITY,
+                0, 0);
+
+int sd_card_session_start(void) {
+  if (session_file_open) {
+    return 0;
+  }
+  if (!sd_init_success) {
+    LOG_ERR("sd_card_session_start(): SD card was never successfully mounted");
+    return -ENODEV;
+  }
+
+  fs_file_t_init(&session_file);
+  int ret = fs_open(&session_file, session_file_name, FS_O_CREATE | FS_O_WRITE);
+  if (ret) {
+    LOG_ERR("Failed to open session file %s: %d", session_file_name, ret);
+    return ret;
+  }
+  session_file_open = true;
+  sd_buffer_pos = 0;
+
+  static const char welcome_message[] = "SESSION START\n";
+  ret = fs_write(&session_file, welcome_message, sizeof(welcome_message) - 1);
+  if (ret < 0) {
+    LOG_ERR("Failed to write session header: %d", ret);
+  }
+
+  LOG_INF("SD session opened: %s", session_file_name);
+  return 0;
+}
+
+void sd_card_session_stop(void) {
+  if (!session_file_open) {
+    return;
+  }
+
+  k_sem_give(&sd_flush_request_sem);
+  int ret = k_sem_take(&sd_flush_done_sem, K_MSEC(2000));
+  if (ret != 0) {
+    LOG_ERR("sd_card_session_stop(): write thread did not confirm flush within 2s");
+  }
+}
+
+#if defined(CONFIG_NRF_SD)
+void sd_card_stream_started(void) {
+  if (communication_medium != SD && communication_medium != SD_AND_BLE) {
+    return;
+  }
+  sd_active_stream_count++;
+  if (sd_active_stream_count == 1) {
+    sd_card_session_start();
+  }
+}
+
+void sd_card_stream_stopped(void) {
+  if (communication_medium != SD && communication_medium != SD_AND_BLE) {
+    return;
+  }
+  if (sd_active_stream_count > 0) {
+    sd_active_stream_count--;
+  }
+  if (sd_active_stream_count == 0) {
+    sd_card_session_stop();
+  }
+}
+#endif
+

@@ -45,6 +45,7 @@
 #include <zephyr/usb/usb_device.h>
 #include <zephyr/usb/usbd.h>
 
+#include "bsp/power/power.h"
 #include "bsp/pwr_bsp.h"
 #include "pwr/pwr.h"
 #include "pwr/pwr_common.h"
@@ -53,6 +54,7 @@
 #include "afe/ads_appl.h"
 #include "afe/ads_spi.h"
 #include "ble/ble_appl.h"
+#include "core/command_dispatcher.h"
 #include "core/common.h"
 #include "sensors/imu/imu_appl.h"
 #include "sensors/mic/mic_appl.h"
@@ -74,7 +76,12 @@
 #if defined(CONFIG_DUMMY_SENSOR)
   #include "sensors/dummy_sensor/dummy_sensor_appl.h"
 #endif
+#if defined(CONFIG_NRF_SD)
+  #include "sd_card/sd_card_init.h"
+#endif
 
+// Selection of desired communication medium
+data_save_medium communication_medium = NONE;
 // Inter-board hardware synchronization
 #include "core/board_sync.h"
 
@@ -141,6 +148,24 @@ static bool battery_adc_available(void) {
 }
 
 
+#define DEBUG_GPIO 12
+
+static const struct device *gpio0_dev = DEVICE_DT_GET(DT_NODELABEL(gpio0));
+
+int debug_gpio_init(void)
+{
+    if (!device_is_ready(gpio0_dev)) {
+        return -ENODEV;
+    }
+
+    return gpio_pin_configure(gpio0_dev, DEBUG_GPIO, GPIO_OUTPUT_INACTIVE);
+}
+
+
+
+
+
+
 int main(void) {
   int ret = 0;
 
@@ -200,31 +225,6 @@ int main(void) {
     return -1;
   }
 
-
-  /* Power the enabled ExG boards when Wi-Fi shield is present. */
-  #if IS_ENABLED(CONFIG_WI_FI)
-
-  #if IS_ENABLED(CONFIG_SENSOR_EEG)
-      LOG_INF("Powering EEG rails (VA1/VD1)");
-      ret = power_exg_on(0);
-      if (ret != 0) {
-          LOG_ERR("Failed to power EEG rails: %d", ret);
-          return ret;
-      }
-  #endif
-
-  #if IS_ENABLED(CONFIG_SENSOR_EMG)
-      LOG_INF("Powering EMG rails");
-      ret = power_exg_on(1);
-      if (ret != 0) {
-          LOG_ERR("Failed to power EMG rails: %d", ret);
-          return ret;
-      }
-  #endif
-
-  #endif /* CONFIG_WI_FI */
-
-
   /* Initialize the shared ADS1298 interface. */
   #if IS_ENABLED(CONFIG_SENSOR_EEG) || IS_ENABLED(CONFIG_SENSOR_EMG)
 
@@ -244,36 +244,6 @@ int main(void) {
 
   #endif
 
-
-  #if IS_ENABLED(CONFIG_WI_FI)
-
-      LOG_INF("Initializing Wi-Fi/SD shield...");
-      ret = wifi_sd_shield_cs_init();
-      if (ret != 0) {
-          LOG_ERR("Wi-Fi/SD shield initialization failed: %d", ret);
-          return ret;
-      }
-
-      ret = initial_handshake_nrf_esp();
-      if (ret != 0) {
-          LOG_ERR("Initial handshake with ESP32 failed: %d", ret);
-          return ret;
-      }
-
-      LOG_INF("Wi-Fi/SD shield initialized");
-
-  #else
-
-      struct uart_data_t *buf = k_malloc(sizeof(*buf));
-      if (buf == NULL) {
-          LOG_ERR("Failed to allocate UART data buffer");
-          return -ENOMEM;
-      }
-
-      LOG_INF("Starting BLE advertisements...");
-      start_bluetooth_adverts();
-
-  #endif
 
 
   #if defined(CONFIG_DUMMY_SENSOR)
@@ -348,6 +318,111 @@ int main(void) {
       LOG_INF("mmWave radar initialized");
     }
   #endif
+
+  
+  /* Default: BLE advertising starts after all shields have been initialized */
+  struct uart_data_t *buf = k_malloc(sizeof(*buf));
+  if (buf == NULL) {
+      LOG_ERR("Failed to allocate UART data buffer");
+      return -ENOMEM;
+  }
+
+  LOG_INF("Starting BLE advertisements...");
+  start_bluetooth_adverts();
+
+
+  LOG_INF("Initilizing debug GPIO...");
+  if (debug_gpio_init() != 0) {
+      LOG_ERR("Debug GPIO initialization failed");
+      return -1;
+  }
+
+  gpio_pin_set(gpio0_dev, DEBUG_GPIO, 1); // Set debug GPIO high to indicate that the main thread has started
+  while(communication_medium == NONE) {
+    // stay here until we decide what type of communication medium we want to use (BLE, WiFi/SD, SD-only, BLE + SD)
+    // this is controlled by the command dispatcher 
+    k_msleep(1);
+
+    // just for now hard coded
+    communication_medium = SD; // for now we will use BLE as default, but this will be changed by the command dispatcher
+    nrf_shield_state.emg_enabled = true;
+    nrf_shield_state.eeg_enabled = false;
+  }
+
+  /* TO-DO: have a dedicated file for this, otherwise the code explodes. maybe in core folder*/
+
+  switch (communication_medium) {
+    case BLE:
+      LOG_INF("Communication medium: BLE");
+      break;
+    case WIFI:
+
+      LOG_INF("Communication medium: WiFi/SD shield");
+      // Important, we need to power up the ExG shield before we can use the WiFi/SD shiled
+
+
+      // ensure that either EMG or EEG shield is powered up (power sequencing is different)
+      if (nrf_shield_state.eeg_enabled && !nrf_shield_state.emg_enabled) {
+        LOG_INF("Powering EEG rails (VA1/VD1)");
+        ret = power_exg_on(0);
+        if (ret != 0) {
+            LOG_ERR("Failed to power EEG rails: %d", ret);
+            return ret;
+        }
+      }
+      if (nrf_shield_state.emg_enabled && !nrf_shield_state.eeg_enabled) {
+        LOG_INF("Powering EMG rails (VA0/VD0)");
+        ret = power_exg_on(1);
+        if (ret != 0) {
+            LOG_ERR("Failed to power EMG rails: %d", ret);
+            return ret;
+        }
+      }
+#if defined(CONFIG_WI_FI)
+      LOG_INF("Initializing Wi-Fi/SD shield...");
+      ret = wifi_sd_shield_cs_init();
+      if (ret != 0) {
+          LOG_ERR("Wi-Fi/SD shield initialization failed: %d", ret);
+          return ret;
+      }
+
+      ret = initial_handshake_nrf_esp();
+      if (ret != 0) {
+          LOG_ERR("Initial handshake with ESP32 failed: %d", ret);
+          return ret;
+      }
+
+      LOG_INF("Wi-Fi/SD shield initialized");
+#else
+      LOG_ERR("communication_medium=WIFI selected, but CONFIG_WI_FI is not compiled into this firmware");
+      return -ENOTSUP;
+#endif
+
+      break;
+
+    case SD:
+    case SD_AND_BLE:
+      LOG_INF("Communication medium: %s", communication_medium == SD ? "SD shield" : "SD shield + BLE");
+      k_msleep(3000); // wait a second to let the SD card settle after power-up
+
+      /* One-time mount + first-session-filename bring-up (sd_card_init.c).
+       * Per-recording-session file open/close is handled separately, on
+       * each streaming START/STOP command (sd_card_stream_started()/
+       * sd_card_stream_stopped(), sd_card_appl.c). */
+      LOG_INF("Initializing SD card...");
+      ret = sd_card_init();
+      if (ret != 0) {
+          LOG_ERR("SD card init failed: %d", ret);
+          //return ret;
+      }
+      /* Let the write thread's main loop start; it still won't do anything
+       * until the first session file is actually opened. */
+      k_sem_give(&sd_card_start_sem);
+      break;
+    default:
+      LOG_ERR("Invalid communication medium selected");
+      return -1;
+  }
 
   LOG_INF("Main thread started");
   while (1) {
