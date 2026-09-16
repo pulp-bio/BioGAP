@@ -233,10 +233,11 @@ void sd_card_session_stop(void) {
   }
 
   k_sem_give(&sd_flush_request_sem);
-  int ret = k_sem_take(&sd_flush_done_sem, K_MSEC(2000));
+  int ret = k_sem_take(&sd_flush_done_sem, K_NO_WAIT);
   if (ret != 0) {
     LOG_ERR("sd_card_session_stop(): write thread did not confirm flush within 2s");
   }
+    LOG_INF("=========SD session stop complete============");
 }
 
 #if defined(CONFIG_NRF_SD)
@@ -254,6 +255,8 @@ void sd_card_stream_stopped(void) {
   if (communication_medium != SD && communication_medium != SD_AND_BLE) {
     return;
   }
+  // we reduce the counter of active streams, to make sure that all sensors have received
+  // the stop command. 
   if (sd_active_stream_count > 0) {
     sd_active_stream_count--;
   }

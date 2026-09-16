@@ -410,15 +410,21 @@ int main(void) {
        * each streaming START/STOP command (sd_card_stream_started()/
        * sd_card_stream_stopped(), sd_card_appl.c). */
       LOG_INF("Initializing SD card...");
-      ret = sd_card_init();
-      if (ret != 0) {
-          LOG_ERR("SD card init failed: %d", ret);
-          //return ret;
-      }
-      /* Let the write thread's main loop start; it still won't do anything
-       * until the first session file is actually opened. */
-      k_sem_give(&sd_card_start_sem);
+      #if defined(CONFIG_NRF_SD)
+
+        ret = sd_card_init();
+        if (ret != 0) {
+            LOG_ERR("SD card init failed: %d", ret);
+            //return ret;
+        }
+        /* Let the write thread's main loop start; it still won't do anything
+        * until the first session file is actually opened. */
+
+        k_sem_give(&sd_card_start_sem);
+      #endif
       break;
+      //k_sem_give(&sd_card_start_sem);
+    
     default:
       LOG_ERR("Invalid communication medium selected");
       return -1;

@@ -99,6 +99,22 @@ int sd_card_init(void)
 		return ret;
 	}
 
+	/* TEMP DIAGNOSTIC: f_frsize is the cluster/allocation-unit size FatFs
+	 * itself is using for this card, in bytes (fs->csize sectors * sector
+	 * size -- see fat_fs.c's fatfs_statvfs()). A small value here (e.g.
+	 * 512, meaning 1 sector/cluster) would force f_write() to clip every
+	 * write to a single sector at the cluster boundary, regardless of our
+	 * own SD_WRITE_BUFFER_SIZE -- the suspected cause of the single-CMD24
+	 * pattern seen on the logic analyzer. */
+	struct fs_statvfs vfs_stat;
+	ret = fs_statvfs(SD_MNT_POINT, &vfs_stat);
+	if (ret == 0) {
+		LOG_INF("SD volume: cluster size (f_frsize)=%lu bytes, sector size (f_bsize)=%lu bytes",
+			(unsigned long)vfs_stat.f_frsize, (unsigned long)vfs_stat.f_bsize);
+	} else {
+		LOG_ERR("fs_statvfs failed: %d", ret);
+	}
+
 	sd_init_success = true;
 
 	/* Diagnostic: confirm the mount actually worked and see what's

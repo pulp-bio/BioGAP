@@ -86,5 +86,17 @@ void wulpus_stop(void);
  */
 bool wulpus_is_streaming(void);
 
+/**
+ * @brief Clear the post-stop "absorb one package without restarting" latch.
+ *
+ * wulpus_stop() sets this latch so the host's trailing post-stop restart
+ * package (forwarded to wulpus_set_msp_config() via command_dispatcher.c's
+ * default: case) updates the MSP430 TX buffer without silently resuming
+ * streaming. Call this from START_WULPUS_STREAMING before a genuine new
+ * session's config arrives, in case that trailing package was ever lost
+ * (e.g. dropped on the BLE link) and never cleared the latch itself.
+ */
+void wulpus_reset_stop_flag(void);
+
 extern bool wulpus_cfg_sent; 
 #endif /* WULPUS_APPL_H */

@@ -55,6 +55,7 @@
 #include "ble/ble_appl.h"
 #include "bsp/pwr_bsp.h"
 #include "core/command_dispatcher.h"
+#include "sd_card/sd_card_appl.h"
 
 #include <nrfx_spim.h>
 #include <zephyr/device.h>
@@ -174,7 +175,33 @@ static uint16_t wulpus_frame_counter = 0;
  * State flags
  *============================================================================*/
 static volatile bool msp_conf_received = false;
+/* True once the MSP430 SPI/GPIO handshake has ever been initialized, and
+ * intentionally never reset back to false afterwards (including by
+ * wulpus_stop() -- see wulpus_forwarding_enabled below). Confirmed via the
+ * HOST_DATA_RDY-edge diagnostic that once this goes false and back to true
+ * again, the MSP430 never raises HOST_DATA_RDY afterwards -- it apparently
+ * needs every edge it raises answered on SPI, indefinitely, or it stops
+ * trying. Gates data_rdy_gpio_cb()'s semaphore give only. */
 static volatile bool wulpus_active     = false;
+
+/* Whether an acquired frame should actually be forwarded/written (BLE/SD).
+ * Separate from wulpus_active on purpose: wulpus_stop() only clears this,
+ * so the SPI handshake with the MSP430 stays alive (every HOST_DATA_RDY
+ * edge still gets a real SPI response, see wulpus_spi_thread()) while
+ * streaming is actually paused -- acquired frames are just discarded
+ * instead of forwarded. */
+static volatile bool wulpus_forwarding_enabled = false;
+
+/* Set by wulpus_stop(), consumed by wulpus_set_msp_config(): the host's stop
+ * sequence sends a trailing restart/config package right after
+ * STOP_WULPUS_STREAMING (see command_dispatcher.c), which still has to reach
+ * wulpus_set_msp_config() -- dropping it there left the MSP430 never told to
+ * reset. But that function's normal "package complete" path also re-asserts
+ * HOST_LINK_RDY and sets wulpus_forwarding_enabled=true, which un-does the
+ * stop and silently resumes streaming (new frames kept arriving/getting
+ * written to SD after the user pressed stop). This flag lets that one
+ * absorbed package update m_tx_buf as usual without re-arming streaming. */
+static volatile bool wulpus_stopping   = false;
 
 /*
  * Write position for BLE-fragmented MSP430 config assembly.
@@ -237,6 +264,12 @@ static void data_rdy_gpio_cb(const struct device *dev,
     ARG_UNUSED(cb);
     ARG_UNUSED(pins);
 
+    /* TEMP DIAGNOSTIC: confirm whether the MSP430 ever raises HOST_DATA_RDY
+     * again after a stop/restart cycle. Pure diagnostic, no behavior change
+     * (the wulpus_active gate below is untouched). Remove once the
+     * restart-after-stop issue is root-caused. */
+    //LOG_INF("HOST_DATA_RDY edge (wulpus_active=%d)", wulpus_active);
+
     if (wulpus_active) {
         k_sem_give(&wulpus_data_rdy_sem);
     }
@@ -295,6 +328,15 @@ static void wulpus_spi_thread(void *a, void *b, void *c)
             if (k_sem_take(&wulpus_spim_done, K_MSEC(100)) != 0) {
                 LOG_ERR("SPIM xfer %d timeout", i);
             }
+        }
+
+        /* The transfer above always ran, keeping the MSP430's SPI handshake
+         * satisfied. While stopped (wulpus_forwarding_enabled false), the
+         * result is discarded here instead: don't advance the ring buffer
+         * or wake the forwarding thread, so nothing gets written/sent. The
+         * same slot is simply reused by the next real acquisition. */
+        if (!wulpus_forwarding_enabled) {
+            continue;
         }
 
         /* Frame complete – advance write pointer */
@@ -401,7 +443,10 @@ static void wulpus_forward_thread(void *a, void *b, void *c)
      * rewritten per chunk/frame below; the reserved bytes [208..210] stay zero. */
     memset(ble_packet, 0, WULPUS_BLE_PKT_SIZE);
 
-#if defined(CONFIG_WI_FI)
+#if defined(CONFIG_WI_FI) || defined(CONFIG_NRF_SD)
+    /* Combined single-packet format, shared by the ESP/WiFi relay and the
+     * direct-to-SD-card path -- one write per frame instead of 4, and one
+     * contiguous 815-byte record instead of 4 fragmented 211-byte ones. */
     uint8_t esp_packet[WULPUS_ESP_PACKET_SIZE];
     /* Zero once. The header [0], metadata [1..6] and SPI payload [7..811] are
      * rewritten per frame below; the reserved bytes [811..814] stay zero. */
@@ -422,9 +467,21 @@ static void wulpus_forward_thread(void *a, void *b, void *c)
             uint32_t ts_us = m_frame_ts[current_buffer];
             wulpus_frame_counter++;
 
-            if (communication_medium != WIFI) {
+            /* communication_medium fully determines routing here: BLE/SD_AND_BLE
+             * get the legacy 4x211-byte-chunk dongle format over BLE, SD/SD_AND_BLE
+             * get the combined 815-byte format written to the SD card, WIFI gets
+             * the same combined format relayed to the ESP. SD_AND_BLE sends two
+             * different byte layouts to its two destinations, so this can't go
+             * through dispatch_stream_data() (which sends identical bytes to
+             * every destination) -- each transport's own send function is called
+             * directly instead, same as the WIFI case already did. */
+            bool want_ble  = (communication_medium == BLE || communication_medium == SD_AND_BLE);
+            bool want_sd   = (communication_medium == SD || communication_medium == SD_AND_BLE);
+            bool want_wifi = (communication_medium == WIFI) && wulpus_cfg_sent;
+
+            if (want_ble) {
                 /* Legacy 4x211-byte-chunk format, matching the existing WULPUS
-                 * receiver dongle protocol (BLE, SD, SD_AND_BLE). */
+                 * receiver dongle protocol. */
                 ble_packet[WULPUS_META_CNT_OFF]     = (uint8_t)(frame_no);
                 ble_packet[WULPUS_META_CNT_OFF + 1] = (uint8_t)(frame_no >> 8);
                 ble_packet[WULPUS_META_TS_OFF]      = (uint8_t)(ts_us);
@@ -434,23 +491,23 @@ static void wulpus_forward_thread(void *a, void *b, void *c)
 
                 ble_packet[0] = WULPUS_BLE_HDR_XFER_0;
                 memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 0].buffer, WULPUS_BYTES_PER_XFER);
-                dispatch_stream_data(ble_packet, WULPUS_BLE_PKT_SIZE);
+                add_data_to_send_buffer(ble_packet, WULPUS_BLE_PKT_SIZE);
 
                 ble_packet[0] = WULPUS_BLE_HDR_XFER_1;
                 memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 1].buffer, WULPUS_BYTES_PER_XFER);
-                dispatch_stream_data(ble_packet, WULPUS_BLE_PKT_SIZE);
+                add_data_to_send_buffer(ble_packet, WULPUS_BLE_PKT_SIZE);
 
                 ble_packet[0] = WULPUS_BLE_HDR_XFER_2;
                 memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 2].buffer, WULPUS_BYTES_PER_XFER);
-                dispatch_stream_data(ble_packet, WULPUS_BLE_PKT_SIZE);
+                add_data_to_send_buffer(ble_packet, WULPUS_BLE_PKT_SIZE);
 
                 ble_packet[0] = WULPUS_BLE_HDR_XFER_3;
                 memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 3].buffer, WULPUS_BYTES_PER_XFER);
-                dispatch_stream_data(ble_packet, WULPUS_BLE_PKT_SIZE);
+                add_data_to_send_buffer(ble_packet, WULPUS_BLE_PKT_SIZE);
             }
-#if defined(CONFIG_WI_FI)
-            else if (wulpus_cfg_sent) {
-                /* Combined single-packet format for the ESP relay (WIFI only). */
+
+#if defined(CONFIG_WI_FI) || defined(CONFIG_NRF_SD)
+            if (want_sd || want_wifi) {
                 esp_packet[0] = WULPUS_FULL_HEADER;
                 esp_packet[WULPUS_META_CNT_OFF]     = (uint8_t)(frame_no);
                 esp_packet[WULPUS_META_CNT_OFF + 1] = (uint8_t)(frame_no >> 8);
@@ -466,11 +523,20 @@ static void wulpus_forward_thread(void *a, void *b, void *c)
                 }
                 esp_packet[WULPUS_ESP_PACKET_SIZE - 1] = WULPUS_FULL_TAILER;
 
-                uint8_t tx_id_sent = esp_packet[8];
-                uint16_t wulpus_msp_acq_nr = ((uint16_t)esp_packet[10] << 8) | (uint16_t)esp_packet[9];
-                LOG_INF("Sending WULPUS frame %d to ESP, header: 0x%02X, tailer: 0x%02X, acq_nr: %d, tx_id: %d",
-                        frame_no, esp_packet[0], esp_packet[WULPUS_ESP_PACKET_SIZE - 1], wulpus_msp_acq_nr, tx_id_sent);
-                add_data_to_esp_send_buffer(esp_packet, WULPUS_ESP_PACKET_SIZE);
+#if defined(CONFIG_NRF_SD)
+                if (want_sd) {
+                    sd_card_queue_data(esp_packet, WULPUS_ESP_PACKET_SIZE);
+                }
+#endif
+#if defined(CONFIG_WI_FI)
+                if (want_wifi) {
+                    uint8_t tx_id_sent = esp_packet[8];
+                    uint16_t wulpus_msp_acq_nr = ((uint16_t)esp_packet[10] << 8) | (uint16_t)esp_packet[9];
+                    LOG_INF("Sending WULPUS frame %d to ESP, header: 0x%02X, tailer: 0x%02X, acq_nr: %d, tx_id: %d",
+                            frame_no, esp_packet[0], esp_packet[WULPUS_ESP_PACKET_SIZE - 1], wulpus_msp_acq_nr, tx_id_sent);
+                    add_data_to_esp_send_buffer(esp_packet, WULPUS_ESP_PACKET_SIZE);
+                }
+#endif
             }
 #endif
 
@@ -524,7 +590,7 @@ void wulpus_init(void)
         return;
     }
 
-    /* --- NRFX SPIM3 – same pattern as ADS1298 (SPIM2) --- */
+    /* --- NRFX SPIM2 – same pattern as ADS1298 (SPIM2) --- */
 #if defined(__ZEPHYR__)
     IRQ_CONNECT(NRFX_IRQ_NUMBER_GET(NRF_SPIM_INST_GET(WULPUS_SPIM_INST_IDX)),
                 WULPUS_SPI_INT_PRIO,
@@ -600,13 +666,26 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len)
         return;
     }
 
+    if (wulpus_stopping) {
+        /* This completed package is the host's post-stop trailing
+         * restart/reset package, not a real start -- m_tx_buf is now
+         * updated (so the MSP430 sees it on its next transfer), but do NOT
+         * resume forwarding: leave wulpus_forwarding_enabled false, exactly
+         * as wulpus_stop() left it. */
+        wulpus_stopping = false;
+        LOG_INF("WULPUS post-stop restart package absorbed (tx_buf filled %u/%u) – staying stopped",
+                (unsigned)m_tx_write_pos, (unsigned)WULPUS_BYTES_PER_XFER);
+        return;
+    }
+
     /* Reset ring buffer */
     buffer_counter = 0;
     current_buffer = 0;
     buffer_content = 0;
 
-    msp_conf_received = true;
-    wulpus_active     = true;
+    msp_conf_received         = true;
+    wulpus_active              = true;
+    wulpus_forwarding_enabled  = true;
 
     /* Assert HOST_LINK_RDY → MSP430 will start sending US frames */
     gpio_pin_set_dt(&host_link_rdy, 1);
@@ -617,15 +696,30 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len)
 
 void wulpus_stop(void)
 {
-    wulpus_active     = false;
-    msp_conf_received = false;
+    /* wulpus_active is deliberately left untouched (see its declaration
+     * comment): the MSP430 SPI handshake stays alive, every HOST_DATA_RDY
+     * edge still gets answered on SPI (wulpus_spi_thread), just discarded
+     * instead of forwarded. Only wulpus_forwarding_enabled actually stops
+     * streaming.
+     *
+     * TEMP EXPERIMENT, still isolating one variable at a time: HOST_LINK_RDY
+     * is also left untouched here for now (not driven low), continuing the
+     * prior isolated test. Revert to gpio_pin_set_dt(&host_link_rdy, 0) once
+     * the wulpus_active/wulpus_forwarding_enabled split alone is confirmed
+     * to fix (or not fix) the restart issue. */
+    wulpus_forwarding_enabled = false;
+    msp_conf_received         = false;
+    wulpus_stopping           = true;
 
-    gpio_pin_set_dt(&host_link_rdy, 0);
-
-    LOG_INF("WULPUS stopped – HOST_LINK_RDY LOW");
+    LOG_INF("WULPUS stop command received – forwarding disabled (wulpus_active/HOST_LINK_RDY untouched, temp experiment)");
 }
 
 bool wulpus_is_streaming(void)
 {
-    return wulpus_active;
+    return wulpus_forwarding_enabled;
+}
+
+void wulpus_reset_stop_flag(void)
+{
+    wulpus_stopping = false;
 }

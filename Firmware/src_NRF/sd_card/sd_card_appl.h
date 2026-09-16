@@ -44,10 +44,10 @@
  * frames per call than an optimized build -- matches the margin given to
  * the main thread for the same reason (see prj.conf's CONFIG_MAIN_STACK_SIZE
  * / CONFIG_HW_STACK_PROTECTION comments). */
-#define SD_CARD_THREAD_SIZE 4096
+#define SD_CARD_THREAD_SIZE 8192
 #define SD_CARD_THREAD_PRIORITY 5    // same priority as BLE send thread
 #define SD_PCKT_MAX_SIZE 850         // Maximum size of a packet (WULPUS is the largest)
-#define SD_WRITE_BUFFER_SIZE 4096    // Accumulation buffer flushed to fs_write() once full
+#define SD_WRITE_BUFFER_SIZE 8192    // Accumulation buffer flushed to fs_write() once full
 
 /* Not yet profiled against real fs_write() latency -- start generous and
  * watch queue_high_water in sd_card_appl.c's periodic "SD write stats" log
