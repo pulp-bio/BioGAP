@@ -49,6 +49,25 @@
 #define SD_PCKT_MAX_SIZE 850         // Maximum size of a packet (WULPUS is the largest)
 #define SD_WRITE_BUFFER_SIZE 8192    // Accumulation buffer flushed to fs_write() once full
 
+/* SD card sector size (confirmed via disk_access_ioctl(DISK_IOCTL_GET_SECTOR_SIZE)
+ * at mount time). Every fs_write() call must land on a whole number of
+ * sectors -- both the session header (below) and sd_card_appl.c's
+ * sd_flush_buffer() are sized/rounded against this -- otherwise FatFs's
+ * f_write() peels off a lone 1-sector CMD24 before the aligned CMD25
+ * remainder on nearly every write, instead of one continuous multi-sector
+ * CMD25. Confirmed via logic analyzer capture on 2026-09-17; padding the
+ * header alone was NOT sufficient, since sd_accumulate() flushes as soon as
+ * the next packet wouldn't fit (e.g. 8018B for pure EXG streaming, not the
+ * full 8192B SD_WRITE_BUFFER_SIZE), which reshifts the alignment on nearly
+ * every flush after the first. */
+#define SD_SECTOR_SIZE 512
+
+/* Session file header is padded to one SD sector so the first
+ * SD_WRITE_BUFFER_SIZE flush starts sector-aligned. read_sd_file.ipynb must
+ * strip this many bytes, not strlen(welcome message), when parsing session
+ * files back. */
+#define SD_SESSION_HEADER_SIZE SD_SECTOR_SIZE
+
 /* Not yet profiled against real fs_write() latency -- start generous and
  * watch queue_high_water in sd_card_appl.c's periodic "SD write stats" log
  * under real multi-sensor load, then size this down once the actual worst

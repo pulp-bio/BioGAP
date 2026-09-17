@@ -112,16 +112,32 @@ void sd_card_queue_data(uint8_t *data, uint16_t size) {
   }
 }
 
-/* Writes out whatever's currently in sd_buffer (if anything) and resets it.
- * Only ever called from sd_card_write_thread() -- session_file/sd_buffer
- * are single-owner, no locking needed. */
-static void sd_flush_buffer(void) {
-  if (sd_buffer_pos == 0) {
+/* Writes out sd_buffer and resets it. Only ever called from
+ * sd_card_write_thread() -- session_file/sd_buffer are single-owner, no
+ * locking needed.
+ *
+ * `final`=false (the mid-stream case, from sd_accumulate() below) writes
+ * only the largest whole number of SD_SECTOR_SIZE sectors currently
+ * buffered, and carries the sub-sector remainder forward instead of
+ * discarding it. This matters because sd_accumulate() flushes as soon as
+ * the next packet wouldn't fit -- e.g. pure EXG streaming (211B packets)
+ * flushes at 8018B, not the full 8192B SD_WRITE_BUFFER_SIZE -- so an
+ * unrounded flush shifts the file's sector alignment on nearly every
+ * flush. That forces FatFs's f_write() to peel off a lone 1-sector CMD24
+ * before the aligned CMD25 remainder on almost every write, regardless of
+ * the session header being sector-aligned (that only fixes the *first*
+ * flush) -- confirmed via logic analyzer capture on 2026-09-17.
+ *
+ * `final`=true (session close) writes everything, including the sub-sector
+ * tail, since no further writes follow it and nothing is left to align. */
+static void sd_flush_buffer(bool final) {
+  size_t flush_len = final ? sd_buffer_pos : (sd_buffer_pos / SD_SECTOR_SIZE) * SD_SECTOR_SIZE;
+  if (flush_len == 0) {
     return;
   }
 
   uint32_t start_cycle = k_cycle_get_32();
-  int ret = fs_write(&session_file, sd_buffer, sd_buffer_pos);
+  int ret = fs_write(&session_file, sd_buffer, flush_len);
   uint32_t write_us = k_cyc_to_us_floor32(k_cycle_get_32() - start_cycle);
 
   sd_write_count++;
@@ -138,19 +154,23 @@ static void sd_flush_buffer(void) {
             sd_queue_high_water, SD_SEND_QUEUE_SIZE, sd_queue_drop_count);
   }
 
-  sd_buffer_pos = 0;
+  size_t leftover = sd_buffer_pos - flush_len;
+  if (leftover > 0) {
+    memmove(sd_buffer, sd_buffer + flush_len, leftover);
+  }
+  sd_buffer_pos = leftover;
 }
 
 /* Copies one packet into sd_buffer, flushing first if it wouldn't fit. */
 static void sd_accumulate(const sd_packet_t *packet) {
   if (sd_buffer_pos + packet->size > sizeof(sd_buffer)) {
-    sd_flush_buffer();
+    sd_flush_buffer(false);
   }
   memcpy(&sd_buffer[sd_buffer_pos], packet->data, packet->size);
   sd_buffer_pos += packet->size;
 
   if (sd_buffer_pos >= sizeof(sd_buffer)) {
-    sd_flush_buffer();
+    sd_flush_buffer(false);
   }
 }
 
@@ -180,7 +200,7 @@ static void sd_card_write_thread(void *arg1, void *arg2, void *arg3) {
       while (k_msgq_get(&sd_send_msgq, &remaining, K_NO_WAIT) == 0) {
         sd_accumulate(&remaining);
       }
-      sd_flush_buffer();
+      sd_flush_buffer(true);
 
       fs_close(&session_file);
       session_file_open = false;
@@ -218,7 +238,10 @@ int sd_card_session_start(void) {
   sd_buffer_pos = 0;
 
   static const char welcome_message[] = "SESSION START\n";
-  ret = fs_write(&session_file, welcome_message, sizeof(welcome_message) - 1);
+  static uint8_t header_sector[SD_SESSION_HEADER_SIZE];
+  memset(header_sector, 0, sizeof(header_sector));
+  memcpy(header_sector, welcome_message, sizeof(welcome_message) - 1);
+  ret = fs_write(&session_file, header_sector, sizeof(header_sector));
   if (ret < 0) {
     LOG_ERR("Failed to write session header: %d", ret);
   }
