@@ -279,7 +279,7 @@ void sd_card_stream_stopped(void) {
     return;
   }
   // we reduce the counter of active streams, to make sure that all sensors have received
-  // the stop command. 
+  // the stop command.
   if (sd_active_stream_count > 0) {
     sd_active_stream_count--;
   }
@@ -288,4 +288,89 @@ void sd_card_stream_stopped(void) {
   }
 }
 #endif
+
+/* ----------------------------------------------------------------------
+ * SD write-path isolation test (START/STOP_SD_FILL_TEST,
+ * SET_SD_FILL_PERIOD_MS in connectivity_commands.h). Pushes
+ * SD_FILL_TEST_CHUNK_SIZE bytes of dummy data through the exact same
+ * sd_card_queue_data() pipeline real sensors use, on a runtime-adjustable
+ * timer, independent of any sensor's own timing/handshake -- lets SD
+ * throughput/reliability be characterized without WULPUS/EXG in the loop.
+ * Content is a repeating incrementing byte pattern, not zeros/randomness:
+ * irrelevant to the SD card, but makes a hex dump of the resulting session
+ * file easy to sanity-check (each chunk is visibly a distinct fill value).
+ * ---------------------------------------------------------------------- */
+static void sd_fill_test_timer_expiry(struct k_timer *timer);
+K_TIMER_DEFINE(sd_fill_test_timer, sd_fill_test_timer_expiry, NULL);
+K_SEM_DEFINE(sd_fill_test_tick_sem, 0, 1);
+static volatile bool sd_fill_test_running = false;
+static uint32_t sd_fill_test_period_ms = SD_FILL_TEST_DEFAULT_PERIOD_MS;
+
+static void sd_fill_test_timer_expiry(struct k_timer *timer) {
+  ARG_UNUSED(timer);
+  k_sem_give(&sd_fill_test_tick_sem);
+}
+
+static void sd_fill_test_thread(void *arg1, void *arg2, void *arg3) {
+  ARG_UNUSED(arg1);
+  ARG_UNUSED(arg2);
+  ARG_UNUSED(arg3);
+  static uint8_t fill_pattern[SD_PCKT_MAX_SIZE];
+  uint8_t fill_value = 0;
+
+  while (1) {
+    k_sem_take(&sd_fill_test_tick_sem, K_FOREVER);
+    if (!sd_fill_test_running) {
+      continue;
+    }
+    memset(fill_pattern, fill_value++, sizeof(fill_pattern));
+    size_t sent = 0;
+    while (sent < SD_FILL_TEST_CHUNK_SIZE) {
+      uint16_t piece = (uint16_t)MIN(SD_PCKT_MAX_SIZE, SD_FILL_TEST_CHUNK_SIZE - sent);
+      sd_card_queue_data(fill_pattern, piece);
+      sent += piece;
+    }
+  }
+}
+
+K_THREAD_DEFINE(sd_fill_test_thread_id, 1024, sd_fill_test_thread, NULL, NULL, NULL,
+                SD_CARD_THREAD_PRIORITY, 0, 0);
+
+int sd_fill_test_start(uint32_t period_ms) {
+  if (period_ms < SD_FILL_TEST_MIN_PERIOD_MS) {
+    LOG_ERR("sd_fill_test_start(): period_ms=%u below minimum %u", period_ms,
+            SD_FILL_TEST_MIN_PERIOD_MS);
+    return -EINVAL;
+  }
+  if (communication_medium != SD && communication_medium != SD_AND_BLE) {
+    LOG_WRN("sd_fill_test_start(): communication_medium is not SD/SD_AND_BLE -- "
+            "chunks will be silently dropped by sd_card_queue_data()");
+  }
+  sd_fill_test_period_ms = period_ms;
+  sd_card_stream_started();
+  sd_fill_test_running = true;
+  k_timer_start(&sd_fill_test_timer, K_MSEC(sd_fill_test_period_ms), K_MSEC(sd_fill_test_period_ms));
+  LOG_INF("SD fill test started: %u bytes every %u ms", SD_FILL_TEST_CHUNK_SIZE, sd_fill_test_period_ms);
+  return 0;
+}
+
+void sd_fill_test_stop(void) {
+  sd_fill_test_running = false;
+  k_timer_stop(&sd_fill_test_timer);
+  sd_card_stream_stopped();
+  LOG_INF("SD fill test stopped");
+}
+
+void sd_fill_test_set_period_ms(uint32_t period_ms) {
+  if (period_ms < SD_FILL_TEST_MIN_PERIOD_MS) {
+    LOG_ERR("sd_fill_test_set_period_ms(): period_ms=%u below minimum %u", period_ms,
+            SD_FILL_TEST_MIN_PERIOD_MS);
+    return;
+  }
+  sd_fill_test_period_ms = period_ms;
+  if (sd_fill_test_running) {
+    k_timer_start(&sd_fill_test_timer, K_MSEC(sd_fill_test_period_ms), K_MSEC(sd_fill_test_period_ms));
+  }
+  LOG_INF("SD fill test period set to %u ms", sd_fill_test_period_ms);
+}
 

@@ -362,6 +362,35 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     }
     break;
 
+  /* SD write-path isolation test -- see connectivity_commands.h and
+   * sd_card_appl.c's "SD write-path isolation test" section. Independent
+   * of the dummy sensor above: no sensor timing/handshake involved. */
+  case START_SD_FILL_TEST: {
+    LOG_INF("Ping START_SD_FILL_TEST");
+    uint32_t period_ms = SD_FILL_TEST_DEFAULT_PERIOD_MS;
+    if (size > 2) {
+      period_ms = sd_fill_test_decode_period(data[1], data[2]);
+    } else {
+      LOG_WRN("START_SD_FILL_TEST without a period value - defaulting to %u ms", period_ms);
+    }
+    sd_fill_test_start(period_ms);
+    break;
+  }
+
+  case STOP_SD_FILL_TEST:
+    LOG_INF("Ping STOP_SD_FILL_TEST");
+    sd_fill_test_stop();
+    break;
+
+  case SET_SD_FILL_PERIOD_MS:
+    LOG_INF("Ping SET_SD_FILL_PERIOD_MS");
+    if (size > 2) {
+      sd_fill_test_set_period_ms(sd_fill_test_decode_period(data[1], data[2]));
+    } else {
+      LOG_WRN("SET_SD_FILL_PERIOD_MS without a period value - ignored");
+    }
+    break;
+
   case START_EEG_STREAMING:
     LOG_INF("Ping START_EEG_STREAMING");
     // the other bytes are the ads configuration

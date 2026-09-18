@@ -1,0 +1,35 @@
+diff --git a/subsys/sd/sd_ops.c b/subsys/sd/sd_ops.c
+index a2934fd856c..79548e6338c 100644
+--- a/subsys/sd/sd_ops.c
++++ b/subsys/sd/sd_ops.c
+@@ -645,6 +645,30 @@ static int card_write(struct sd_card *card, const uint8_t *wbuf, uint32_t start_
+ 	 * See the note in card_read() above. We will not issue CMD23
+ 	 * or CMD12, and expect the host to handle those details.
+ 	 */
++
++	if (num_blocks > 1) {
++		/*
++		 * ACMD23 (SET_WR_BLK_ERASE_COUNT) hints the card how many
++		 * blocks are about to be written, so it can pre-erase that
++		 * whole span up front instead of erasing reactively while
++		 * data is already streaming in. This is advisory only --
++		 * silently ignored by controllers that don't implement it --
++		 * so its result is intentionally not checked: the write
++		 * below proceeds identically whether or not the hint was
++		 * accepted.
++		 */
++		ret = card_app_command(card, card->relative_addr);
++		if (ret == 0) {
++			struct sdhc_command acmd23 = {0};
++
++			acmd23.opcode = SD_APP_SET_WRITE_BLK_ERASE_CNT;
++			acmd23.arg = num_blocks;
++			acmd23.response_type = (SD_RSP_TYPE_R1 | SD_SPI_RSP_TYPE_R1);
++			acmd23.timeout_ms = CONFIG_SD_CMD_TIMEOUT;
++			(void)sdhc_request(card->sdhc, &acmd23, NULL);
++		}
++	}
++
+ 	cmd.opcode = (num_blocks == 1) ? SD_WRITE_SINGLE_BLOCK : SD_WRITE_MULTIPLE_BLOCK;
+ 	if (!(card->flags & SD_HIGH_CAPACITY_FLAG)) {
+ 		/* SDSC cards require block size in bytes, not blocks */

@@ -89,6 +89,14 @@
 #define STOP_DUMMY_STREAMING 244
 #define ESP_STOP_COMMAND 245
 
+/* SD write-path isolation test: pushes fixed-size dummy chunks straight
+ * into the SD write pipeline (sd_card_appl.c), independent of any real or
+ * dummy sensor, so SD throughput/reliability can be characterized without
+ * WULPUS/EXG timing in the loop. See sd_card_appl.h's SD_FILL_TEST_*. */
+#define START_SD_FILL_TEST 246
+#define STOP_SD_FILL_TEST 247
+#define SET_SD_FILL_PERIOD_MS 248
+
 /* Data save medium types */
 typedef enum {
   NONE = 0,

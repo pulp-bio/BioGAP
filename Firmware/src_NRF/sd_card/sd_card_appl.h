@@ -127,6 +127,49 @@ int sd_card_session_start(void);
  */
 void sd_card_session_stop(void);
 
+/* SD write-path isolation test (see connectivity_commands.h's
+ * START/STOP_SD_FILL_TEST, SET_SD_FILL_PERIOD_MS): pushes fixed-size dummy
+ * chunks into the same sd_card_queue_data() pipeline real sensors use, at
+ * a runtime-adjustable period, independent of any sensor's own timing --
+ * lets SD throughput/reliability be characterized in isolation from
+ * WULPUS/EXG. */
+#define SD_FILL_TEST_CHUNK_SIZE SD_WRITE_BUFFER_SIZE
+#define SD_FILL_TEST_DEFAULT_PERIOD_MS 1000
+#define SD_FILL_TEST_MIN_PERIOD_MS 1
+/* Max representable by sd_fill_test_decode_period()'s encoding, see below. */
+#define SD_FILL_TEST_MAX_PERIOD_MS 65025
+
+/**
+ * @brief Decode a period encoded as two NUL-free bytes (BioGUI's
+ * connectivity_commands.py / interface_biogapultra_sdfilltest.py).
+ *
+ * Plain little-endian (low | high << 8) puts a 0x00 byte in the payload
+ * for every period < 256 (the whole "how fast can we go" range this test
+ * exists for) and periodically above it (e.g. 1024, 1280...) -- confirmed
+ * on hardware 2026-09-17 to make the command vanish before it even reaches
+ * this dispatcher (no "Received data from BLE" at all), consistent with
+ * something in the BLE dongle's serial bridge treating 0x00 as a string
+ * terminator/frame byte. Encoding the period as two bijective-base-255
+ * digits (each in [1,255], never 0) avoids this for any value up to
+ * SD_FILL_TEST_MAX_PERIOD_MS. Must match the BioGUI-side encoder exactly.
+ */
+static inline uint32_t sd_fill_test_decode_period(uint8_t d1, uint8_t d2) {
+  return (uint32_t)(d1 - 1) * 255u + (uint32_t)d2;
+}
+
+/**
+ * @brief Start the SD fill test: opens a session (like any other stream)
+ * and begins pushing SD_FILL_TEST_CHUNK_SIZE bytes every period_ms.
+ * @return 0 on success, -EINVAL if period_ms is below SD_FILL_TEST_MIN_PERIOD_MS.
+ */
+int sd_fill_test_start(uint32_t period_ms);
+
+/** @brief Stop the SD fill test and close its session (like any other stream). */
+void sd_fill_test_stop(void);
+
+/** @brief Change the fill period while the test is running (or before starting it). */
+void sd_fill_test_set_period_ms(uint32_t period_ms);
+
 #if defined(CONFIG_NRF_SD)
 /**
  * @brief Call from every streaming command's START handler, before the
