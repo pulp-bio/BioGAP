@@ -184,7 +184,22 @@ void add_data_to_send_buffer(uint8_t *data, uint16_t size) {
 
   ret = k_msgq_put(&send_msgq, &packet, K_NO_WAIT);
   if (ret != 0) {
-    LOG_ERR("Send message queue overflow! Data not sent: %d (err %d)", data, ret);
+    /* Rate-limited: at high stream rates one log per drop floods the log
+     * thread (CPU load during throughput tests). ISR-safe: counters +
+     * k_uptime_get_32() only. */
+    static uint32_t drops_total;
+    static uint32_t drops_since_log;
+    static uint32_t last_log_ms;
+    uint32_t now_ms = k_uptime_get_32();
+
+    drops_total++;
+    drops_since_log++;
+    if ((now_ms - last_log_ms) >= 1000U) {
+      LOG_ERR("Send message queue overflow! %u packet(s) dropped since last report (total %u, err %d)",
+              drops_since_log, drops_total, ret);
+      drops_since_log = 0;
+      last_log_ms = now_ms;
+    }
   } else {
     LOG_DBG("Data enqueued for sending: %d", data);
   }

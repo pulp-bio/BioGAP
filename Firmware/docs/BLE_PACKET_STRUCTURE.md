@@ -36,6 +36,7 @@ response packets the device sends back.
    - [3.4 WULPUS PRO (ultrasound)](#34-wulpus-pro-ultrasound)
    - [3.5 PPG (MAXM86161)](#35-ppg-maxm86161)
    - [3.6 mmWave radar (BGT60TR13C)](#36-mmwave-radar-bgt60tr13c)
+   - [3.7 Sense-Trigger (external sync events)](#37-sense-trigger-external-sync-events)
 4. [Command packets (host → device)](#4-command-packets-host--device)
 5. [Response / status packets (device → host)](#5-response--status-packets-device--host)
 6. [Scaling and units](#6-scaling-and-units)
@@ -76,9 +77,10 @@ so a single stream can carry a mix (e.g. ExG + WULPUS) and be demuxed by header.
 | `0x10`–`0x13` | (metadata tail) | 211 | WULPUS PRO ultrasound chunk (4 = 1 frame) | device → host |
 | `0x60` | `0x61` | 244 | mmWave radar frame chunk (N = 1 frame) | device → host |
 | `0x70` | `0x71` | 211 | PPG data | device → host |
+| `0x58` | `0x59` | 205 | Sense-Trigger external sync events | device → host |
 | `0xFA` (250) | — | 105 | WULPUS MSP430 config | host → device |
 | `0xFB` (251) | — | 105 | WULPUS restart | host → device |
-| 12–51 | — | 1–12 | Command code | host → device |
+| 12–54 | — | 1–12 | Command code | host → device |
 | 14/17/28/29 | `0xAA` | 4 / 7 | Status / version response | device → host |
 | `0x2B` (43) | `0xAA` | 21 | Extended system-status response | device → host |
 
@@ -440,6 +442,43 @@ Samples arrive chirp-major: chirp 0's samples first, then chirp 1's, and so on,
 with the RX antenna as the innermost dimension. A host therefore reshapes a
 frame to `(num_chirps, num_samples, num_rx)`.
 
+## 3.7 Sense-Trigger (external sync events)
+
+Timestamps of edges on the SENSE input (P0.17) driven by an external system
+(e.g. the sync output of an OptiTrack eSync2), for aligning an external
+recording with the BioGAP streams. Unlike the other sensors this is an
+**event stream**: each packet carries a variable number of events.
+
+- **Header:** `0x58` (`SENSE_PCKT_HEADER`) · **Trailer:** `0x59` (`SENSE_PCKT_TAILER`, at byte 204)
+- **Total length:** 205 bytes (`SENSE_PCKT_SIZE`)
+- **Events per packet:** up to 40 (`SENSE_EVTS_PER_PCKT`); count in byte 3
+- **Sent:** when full, after 100 ms (`SENSE_FLUSH_TIMEOUT_MS`) with at least one pending event, and on stop
+- **Firmware:** `sensors/sense_trigger/sense_trigger_appl.c`, `sensors/sense_trigger/sense_trigger_appl.h`
+- **GUI parser:** `biogui/platforms/biogapultra/biogapultra_sense_trigger/interface_biogapultra_sense_trigger.py`
+
+### Overall layout
+
+| Byte | Field name | Data type |
+|---|---|---|
+| 0 | Header (`0x58`) | uint8 |
+| 1-2 | Packet counter | uint16 LE |
+| 3 | Number of valid events N (0–40) | uint8 |
+| 4-203 | 40 event slots × 5 bytes (first N valid, rest zero) | see below |
+| 204 | Trailer (`0x59`) | uint8 |
+
+### Event slot (5 bytes)
+
+| Offset | Field name | Data type |
+|---|---|---|
+| 0-3 | Edge timestamp (µs) | uint32 LE |
+| 4 | Pin level after the edge (1 for rising, 0 for falling) | uint8 |
+
+The timestamp is captured in the GPIO ISR with
+`k_cyc_to_us_floor32(k_cycle_get_32())`, the same clock as the ExG, WULPUS and
+IMU packet timestamps, so events can be placed directly on those timelines.
+Resolution is one 32.768 kHz cycle (~30.5 µs); like the other timestamps it
+wraps every 2^32 µs (~71.6 min).
+
 ---
 
 ## 4. Command packets (host → device)
@@ -489,6 +528,8 @@ characteristic, optionally followed by a config payload. Defined in
 | 49 | `CHANGE_IFGAIN_MMWAVE` | `[1]`: IF gain in dB | set radar IF gain |
 | 50 | `CHANGE_TXPOWER_MMWAVE` | `[1]`: 0–31 | set radar TX power |
 | 51 | `CHANGE_FPS_MMWAVE` | `[1]`: 25 / 50 / 100 / 150 / 200 | set radar frame rate |
+| 53 | `START_SENSE_STREAMING` | `[1]`: edge 1/2/3 (rising/falling/both, default 1); `[2]` optional TRIGGER level 1 = low, 2 = high | arm SENSE, then set TRIGGER |
+| 54 | `STOP_SENSE_STREAMING` | `[1]` optional TRIGGER level 1 = low, 2 = high | set TRIGGER, disarm SENSE, flush events |
 | *any other* | (unrecognised) | full payload | treated as raw WULPUS MSP430 config |
 
 ### mmWave command sequence (44–51)
@@ -515,6 +556,25 @@ configured, and otherwise stored and applied at the next `CONFIGURE_MMWAVE`; a
 `CHANGE_*` sent without its value byte is ignored. Powering off invalidates the
 configuration, so `CONFIGURE_MMWAVE` must be repeated after every
 `TURN_ON_MMWAVE`.
+
+### Sense-Trigger command sequence (53–54)
+
+Payload bytes are 1-based so a command never contains `0x00` (a zero byte was
+found to make the whole command vanish in the BLE dongle's serial bridge). The
+TRIGGER byte is optional; with trigger-based recording (e.g. OptiTrack eSync2
+record input) the host sends the active level on start and the idle level on
+stop:
+
+```
+Peer → Device:  [53][1][2]            (START_SENSE_STREAMING, rising edge, TRIGGER high)
+Device → Peer:  [0x58][cnt][N][ts,level × 40][0x59]   (sense events)
+...
+Peer → Device:  [54][1]               (STOP_SENSE_STREAMING, TRIGGER low)
+```
+
+On start SENSE is armed before TRIGGER is raised, so the first external sync
+edge is not missed. On stop TRIGGER is released first, then SENSE is disarmed
+and the remaining events are sent before the SD session closes.
 
 ### `START_PPG_STREAMING` (39) config payload
 

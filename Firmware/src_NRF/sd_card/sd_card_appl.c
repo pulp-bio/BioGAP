@@ -38,6 +38,9 @@
 #include "sd_card_appl.h"
 #include "core/connectivity_commands.h"
 #include <string.h>
+#if defined(CONFIG_SD_SESSION_VERIFY)
+#include "sd_card/sd_session_verify.h"
+#endif
 
 LOG_MODULE_REGISTER(sd_card_appl, LOG_LEVEL_INF);
 
@@ -79,7 +82,7 @@ void sd_shield_set_active(bool active) {
 }
 
 void sd_card_queue_data(uint8_t *data, uint16_t size) {
-  if (communication_medium != SD && communication_medium != SD_AND_BLE) {
+  if (!medium_has_sd(communication_medium)) {
     return;
   }
   if (!session_file_open) {
@@ -206,12 +209,25 @@ static void sd_card_write_thread(void *arg1, void *arg2, void *arg3) {
       session_file_open = false;
       LOG_INF("SD session closed: %s", session_file_name);
 
+#if defined(CONFIG_SD_SESSION_VERIFY)
+      /* Copy before session_file_name is advanced to the next file. */
+      static char closed_name[PATH_MAX_LEN + 1];
+      strncpy(closed_name, session_file_name, sizeof(closed_name) - 1);
+      closed_name[sizeof(closed_name) - 1] = '\0';
+#endif
+
       int fret = sd_card_get_next_session_file(session_file_name, sizeof(session_file_name));
       if (fret != 0) {
         LOG_ERR("Failed to pre-compute next session filename: %d", fret);
       }
 
       k_sem_give(&sd_flush_done_sem);
+
+#if defined(CONFIG_SD_SESSION_VERIFY)
+      /* After the next name is ready and stop is acknowledged: a new
+       * session can open normally; verify aborts itself if that happens. */
+      sd_session_verify(closed_name);
+#endif
     }
   }
 }
@@ -265,7 +281,7 @@ void sd_card_session_stop(void) {
 
 #if defined(CONFIG_NRF_SD)
 void sd_card_stream_started(void) {
-  if (communication_medium != SD && communication_medium != SD_AND_BLE) {
+  if (!medium_has_sd(communication_medium)) {
     return;
   }
   sd_active_stream_count++;
@@ -275,7 +291,7 @@ void sd_card_stream_started(void) {
 }
 
 void sd_card_stream_stopped(void) {
-  if (communication_medium != SD && communication_medium != SD_AND_BLE) {
+  if (!medium_has_sd(communication_medium)) {
     return;
   }
   // we reduce the counter of active streams, to make sure that all sensors have received
@@ -342,7 +358,7 @@ int sd_fill_test_start(uint32_t period_ms) {
             SD_FILL_TEST_MIN_PERIOD_MS);
     return -EINVAL;
   }
-  if (communication_medium != SD && communication_medium != SD_AND_BLE) {
+  if (!medium_has_sd(communication_medium)) {
     LOG_WRN("sd_fill_test_start(): communication_medium is not SD/SD_AND_BLE -- "
             "chunks will be silently dropped by sd_card_queue_data()");
   }

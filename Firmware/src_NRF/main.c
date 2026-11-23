@@ -79,6 +79,9 @@
 #if defined(CONFIG_NRF_SD)
   #include "sd_card/sd_card_init.h"
 #endif
+#if defined(CONFIG_SENSOR_SENSE_TRIGGER)
+  #include "sensors/sense_trigger/sense_trigger_appl.h"
+#endif
 
 // Selection of desired communication medium
 data_save_medium communication_medium = NONE;
@@ -319,6 +322,17 @@ int main(void) {
     }
   #endif
 
+  #if defined(CONFIG_SENSOR_SENSE_TRIGGER)
+    // Initialize the Sense-Trigger GPIOs (TRIGGER out driven low, SENSE in
+    // with its interrupt disarmed until START_SENSE_STREAMING)
+    LOG_INF("Initializing Sense-Trigger...");
+    if (sense_trigger_init() != 0) {
+      LOG_WRN("Sense-Trigger initialization failed - sense streaming disabled");
+    } else {
+      LOG_INF("Sense-Trigger initialized");
+    }
+  #endif
+
   
   /* Default: BLE advertising starts after all shields have been initialized */
   struct uart_data_t *buf = k_malloc(sizeof(*buf));
@@ -344,7 +358,7 @@ int main(void) {
     k_msleep(1);
 
     // just for now hard coded
-    communication_medium = SD; // for now we will use BLE as default, but this will be changed by the command dispatcher
+    communication_medium = SD_AND_BLE_PREVIEW; // hard-coded until biogui sends SET_BOARD_CONFIG (52)
     nrf_shield_state.emg_enabled = true;
     nrf_shield_state.eeg_enabled = false;
   }
@@ -402,7 +416,11 @@ int main(void) {
 
     case SD:
     case SD_AND_BLE:
-      LOG_INF("Communication medium: %s", communication_medium == SD ? "SD shield" : "SD shield + BLE");
+    case SD_AND_BLE_PREVIEW:
+      LOG_INF("Communication medium: %s",
+              communication_medium == SD         ? "SD shield" :
+              communication_medium == SD_AND_BLE ? "SD shield + BLE" :
+                                                   "SD shield + BLE preview");
       k_msleep(3000); // wait a second to let the SD card settle after power-up
 
       /* One-time mount + first-session-filename bring-up (sd_card_init.c).

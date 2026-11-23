@@ -52,7 +52,23 @@ option(MMWAVE_ONLY "Build a radar-only image (Zephyr SPI, no working ExG)" OFF)
 # requires (shield-specific GPIO/peripheral init can no longer happen
 # unconditionally at boot -- it has to wait for the GUI's post-connection
 # shield-selection command).
-set(SHIELD "SENSEI_ExGShield SENSEI_PPGShield SENSEI_WiFi_SD_Shield_V1 SENSEI_SD_Shield")
+#
+# SENSEI_Sense_Trigger (P0.17 in / P0.18 out / P0.19 mux select): its nodes
+# are only driven when CONFIG_SENSOR_SENSE_TRIGGER=y.
+# P0.18/P0.19 are shared with SENSEI_WiFi_SD_Shield_V1's gpio_nrf_qspi_cs(_sel).
+#
+# SENSEI_SD_Shield / SENSEI_Sense_Trigger are only added when enabled in
+# prj.conf (same scan as CONFIG_SENSOR_MMWAVE above):
+# - SD shield overlay sets &spi3 status="okay" -> the SPIM3 driver claims
+#   P0.13-P0.16 at boot even with CONFIG_NRF_SD=n
+# - both off -> SHIELD list identical to main (A/B comparison builds)
+set(SHIELD "SENSEI_ExGShield SENSEI_PPGShield SENSEI_WiFi_SD_Shield_V1")
+if(MMWAVE_PRJ_CONF_TEXT MATCHES "\n[ \t]*CONFIG_NRF_SD[ \t]*=[ \t]*y")
+    string(APPEND SHIELD " SENSEI_SD_Shield")
+endif()
+if(MMWAVE_PRJ_CONF_TEXT MATCHES "\n[ \t]*CONFIG_SENSOR_SENSE_TRIGGER[ \t]*=[ \t]*y")
+    string(APPEND SHIELD " SENSEI_Sense_Trigger")
+endif()
 
 if(MMWAVE_FROM_PRJ_CONF OR MMWAVE_SHIELD OR MMWAVE_ONLY)
     string(APPEND SHIELD " SENSEI_mmWaveShield")
@@ -103,6 +119,7 @@ target_sources(app PRIVATE
     core/i2c_helpers.c
     core/board_sync.c
     core/command_dispatcher.c
+    core/ble_preview.c
 
     # BSP
     bsp/pwr_bsp.c
@@ -213,6 +230,18 @@ if(CONFIG_NRF_SD)
         sd_card/sd_card_init.c
         sd_card/sd_card_functions.c
         sd_card/sd_card_appl.c
+    )
+    # Debug: read-back check of each closed session (default off)
+    if(CONFIG_SD_SESSION_VERIFY)
+        target_sources(app PRIVATE sd_card/sd_session_verify.c)
+    endif()
+endif()
+
+# Sense-Trigger (external sync I/O, e.g. OptiTrack eSync2): TRIGGER output +
+# timestamped SENSE input, pins from the SENSEI_Sense_Trigger shield.
+if(CONFIG_SENSOR_SENSE_TRIGGER)
+    target_sources(app PRIVATE
+        sensors/sense_trigger/sense_trigger_appl.c
     )
 endif()
 

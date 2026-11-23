@@ -30,6 +30,7 @@ src_NRF/
 │   ├── mic/                    PDM microphone
 │   ├── ppg_new/                MAXM86161 PPG (1-8x via TCA9548A I2C mux)
 │   ├── wulpus/                 WULPUS ultrasound probe (MSP430 bridge)
+│   ├── sense_trigger/          External sync I/O: timestamped SENSE input + TRIGGER output
 │   └── dummy_sensor/            Synthetic data generator, no hardware required
 ├── spi/                       Shared SPI_A bus (SPIM4) — see §4
 └── wifi_sd_shield/             ESP32-C6 WiFi/SD shield transport
@@ -121,6 +122,7 @@ Opcodes live in `core/connectivity_commands.h` (transport-agnostic superset of t
 | `mic/` | PDM microphone | Timestamped packets (harmonized first-sample convention, matching ExG) |
 | `ppg_new/` | 1-8× MAXM86161 via TCA9548A I2C mux | `CONFIG_SENSOR_PPG_NEW`; config parsed from the start-streaming payload |
 | `wulpus/` | MSP430 ultrasound bridge, on SPI_B | `CONFIG_SENSOR_WULPUS` (default-enabled); BLE-only rich config, forwards raw MSP430 config bytes |
+| `sense_trigger/` | 2 spare GPIOs (SENSEI_Sense_Trigger shield: SENSE P0.17 in, TRIGGER P0.18 out via the P0.19-selected mux) | `CONFIG_SENSOR_SENSE_TRIGGER`; timestamps external sync edges in the ISR (same µs clock as ExG/WULPUS/IMU), optional TRIGGER drive on start/stop — e.g. OptiTrack eSync2 alignment |
 | `dummy_sensor/` | None | `CONFIG_DUMMY_SENSOR`; generates synthetic ExG-shaped packets on a timer, routes through the same BLE/WiFi send path as a real sensor — useful for pipeline testing without hardware |
 
 ## 8. BSP and Cross-Cutting (`bsp/`, `core/`)
@@ -136,8 +138,8 @@ Opcodes live in `core/connectivity_commands.h` (transport-agnostic superset of t
 
 ## 9. Build Configuration
 
-- **`CMakeLists.txt`**: selects shields (`SENSEI_ExGShield`, `SENSEI_PPGShield`, `SENSEI_WiFi_SD_Shield_V1` — all defined in the sensei-sdk repo, not in this one), and conditionally compiles WULPUS, PMIC noise test, PPG_NEW, WiFi/SD shield + dispatcher, and dummy sensor sources based on their Kconfig symbols.
-- **`Kconfig`**: `SENSOR_EEG`, `SENSOR_EMG`, `SENSOR_WULPUS`, `SENSOR_PPG_NEW` (+ sub-options), `WI_FI`, `DUMMY_SENSOR`, `PMIC_NOISE_TEST`, plus Multi-Board Sync and State Machine menus.
+- **`CMakeLists.txt`**: selects shields (`SENSEI_ExGShield`, `SENSEI_PPGShield`, `SENSEI_WiFi_SD_Shield_V1`, `SENSEI_SD_Shield`, `SENSEI_Sense_Trigger` — all defined in the sensei-sdk repo, not in this one), and conditionally compiles WULPUS, PMIC noise test, PPG_NEW, WiFi/SD shield + dispatcher, and dummy sensor sources based on their Kconfig symbols.
+- **`Kconfig`**: `SENSOR_EEG`, `SENSOR_EMG`, `SENSOR_WULPUS`, `SENSOR_PPG_NEW` (+ sub-options), `WI_FI`, `NRF_SD`, `SENSOR_SENSE_TRIGGER`, `DUMMY_SENSOR`, `PMIC_NOISE_TEST`, plus Multi-Board Sync and State Machine menus.
 - **`prj.conf`**: default `y`/`n` values for the above, BLE stack config, SPI instance enables (`CONFIG_NRFX_SPIM4`, `CONFIG_NRFX_SPIM2`), logging/debug backends, MCUboot.
 
 Shield devicetree overlays (GPIO/pin definitions) live in the [sensei-sdk](https://github.com/pulp-bio/sensei-sdk) repo under `NRF/boards/shields/`, not in this repository — see the top-level `Documentation/firmware/getting_started.md` for the two-repo build setup.

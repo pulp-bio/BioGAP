@@ -336,3 +336,76 @@ radar streams, for time-aligning recordings against a reference device
 (Finapres / NovaScope). Its current level is mirrored into bit 0 of every packet
 timestamp, so the alignment is recoverable from the data stream alone. When the
 option is off the bit is always 0 and the packet layout is unchanged.
+
+## Sense-Trigger Module (`sensors/sense_trigger/`)
+
+External sync I/O for aligning BioGAP recordings with another acquisition
+system, e.g. an OptiTrack motion-capture system through its eSync2 box. Built
+only when `CONFIG_SENSOR_SENSE_TRIGGER=y` (see
+[Configuration](./configuration.md#sense-trigger-external-sync-io)).
+
+### Files
+
+| File | Purpose |
+|------|---------|
+| `sense_trigger_appl.c` | GPIO init, SENSE edge ISR, packetizing thread, start/stop |
+| `sense_trigger_appl.h` | Packet layout, edge/trigger wire values, public API |
+
+### Hardware
+
+| Signal | Pin | Direction | Role |
+|--------|-----|-----------|------|
+| SENSE (sense in) | P0.17 | input | External sync signal; every selected edge is timestamped. Direct to the connector |
+| TRIGGER (sense out) | P0.18 | output | Starts/stops the external recording. To the connector through the TS5A3153 mux |
+| Mux select | P0.19 | output, driven high | TS5A3153 IN = H: P0.18 → `nRF_QSPI_CS_CONN` (connector) instead of the (unmounted) RAM CS |
+
+Both pins are `GPIO_ACTIVE_HIGH` in the `SENSEI_Sense_Trigger` shield overlay.
+External signals must stay within the nRF GPIO supply: level-shift 5 V TTL
+outputs.
+
+### Acquisition Flow
+
+1. `sense_trigger_init()` (boot): TRIGGER output low, SENSE input with its
+   callback registered and the interrupt disarmed.
+2. `START_SENSE_STREAMING` `[53, edge, (trigger)]`: discards stale events,
+   arms the SENSE interrupt on the selected edge, then drives TRIGGER if the
+   trigger byte is present.
+3. On each edge, `sense_gpio_isr()` takes `k_cyc_to_us_floor32(k_cycle_get_32())`
+   first, then queues `{timestamp, level}`. Timestamping in the ISR keeps
+   thread scheduling latency (BLE/SD/WULPUS load) out of the sync timestamp.
+4. `sense_thread()` packs events into 205-byte packets (header `0x58`, up to
+   40 events) and sends them through `dispatch_stream_data()` when full, or
+   after 100 ms with at least one pending event.
+5. `STOP_SENSE_STREAMING` `[54, (trigger)]`: drives TRIGGER first, disarms
+   SENSE, then waits until the remaining events are sent, before the SD
+   session closes.
+
+Command payload bytes are 1-based (edge 1/2/3 = rising/falling/both,
+trigger 1/2 = low/high) because a `0x00` payload byte makes the command vanish
+in the BLE dongle's serial bridge.
+
+### Alignment with EMG/US
+
+The event timestamps use the same clock as the ExG, WULPUS and IMU packet
+timestamps, so the external recording (saved to its own file) is aligned
+offline by matching its frame/sync events to `sense_ts`:
+
+- Resolution: one 32.768 kHz cycle (~30.5 µs)
+- All timestamps wrap every 2^32 µs (~71.6 min): unwrap all streams the same way
+- `counter` gaps in the sense stream mean lost packets (lost events)
+
+### OptiTrack eSync2 example
+
+- eSync2 input (record trigger) ← TRIGGER: in BioGUI enable "Trigger-based
+  recording" with active level High, so START sends `[53, edge, 2]` and STOP
+  sends `[54, 1]`, holding TRIGGER high exactly while BioGAP streams
+- eSync2 output (frame sync) → SENSE: select the edge matching the configured
+  output polarity (rising for active-high pulses)
+
+### State Machine
+
+```
+ERROR (init failed)
+IDLE --sense_start_streaming()--> STREAMING
+STREAMING --sense_stop_streaming()--> STOPPING --final packet sent--> IDLE
+```

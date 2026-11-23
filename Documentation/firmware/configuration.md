@@ -356,6 +356,18 @@ the bin actually contains the returned energy.
 > clear before rewriting the bus configuration. Concurrent ExG + radar streaming
 > has not yet been validated on hardware.
 
+### Sense-Trigger (external sync I/O)
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `CONFIG_SENSOR_SENSE_TRIGGER` | bool | n (`y` in `prj.conf`) | TRIGGER output (P0.18) + timestamped SENSE input (P0.17), see [Sensor Modules](./sensor_modules.md#sense-trigger-module-sensorssense_trigger) |
+
+- Pins come from the `SENSEI_Sense_Trigger` shield (sensei-sdk `NRF/boards/shields/SENSEI_Sense_Trigger/`), always listed in `SHIELD` in `CMakeLists.txt`
+- Compiling it in changes nothing until the host sends `START_SENSE_STREAMING` (53): TRIGGER stays low and the SENSE interrupt stays disarmed
+- P0.18/P0.19 are also declared by `SENSEI_WiFi_SD_Shield_V1` (`gpio_nrf_qspi_cs`/`gpio_nrf_qspi_cs_sel`): do not use the Sense-Trigger together with the WiFi transport
+- P0.18 reaches the connector through the TS5A3153 mux: `sense_trigger_init()` drives P0.19 physically high (NO = `nRF_QSPI_CS_CONN`)
+- Edge selection and trigger-based recording are runtime settings (BioGUI Sense-Trigger dialog), not Kconfig options
+
 ### Board Synchronization
 
 | Option | Type | Default | Description |

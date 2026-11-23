@@ -30,6 +30,8 @@
 #ifndef CONNECTIVITY_COMMANDS_H
 #define CONNECTIVITY_COMMANDS_H
 
+#include <stdbool.h>
+
 /**
  * @file connectivity_commands.h
  * @brief Connectivity Protocol Command Definitions
@@ -79,6 +81,12 @@
  * chunk 2 during ultrasound streaming. */
 #define REQUEST_SYSTEM_STATUS 43
 
+/* Sense-Trigger (sensors/sense_trigger/): external sync I/O. 44-52 are taken
+ * by mmWave/SET_BOARD_CONFIG (ble_commands.h). Payload bytes are 1-based,
+ * never 0x00 -- see sense_trigger_appl.h. Sense packets use header 0x58. */
+#define START_SENSE_STREAMING 53
+#define STOP_SENSE_STREAMING 54
+
 /* Deliberately NOT 250/251 (0xFA/0xFB): sensors/wulpus/wulpus_appl.c treats
  * those as protocol-internal "new config"/"restart" markers embedded in raw
  * MSP430 config bytes forwarded through the same dispatcher (see the
@@ -104,10 +112,23 @@ typedef enum {
   WIFI = 2,
   SD = 3,
   SD_AND_BLE = 4,
+  /* SD gets everything; BLE gets a thinned sanity-check stream
+   * (core/ble_preview.h, CONFIG_BLE_PREVIEW_*) */
+  SD_AND_BLE_PREVIEW = 5,
 } data_save_medium;
 
 /* Defined in main.c, set once at startup by the SET_BOARD_CONFIG handler
  * (command_dispatcher.c) after the GUI's first post-connection command. */
 extern data_save_medium communication_medium;
+
+/* Transport membership per medium -- use these instead of comparing against
+ * individual enum values, so new combined modes can't be missed. */
+static inline bool medium_has_ble(data_save_medium m) {
+  return m == BLE || m == SD_AND_BLE || m == SD_AND_BLE_PREVIEW;
+}
+
+static inline bool medium_has_sd(data_save_medium m) {
+  return m == SD || m == SD_AND_BLE || m == SD_AND_BLE_PREVIEW;
+}
 
 #endif // CONNECTIVITY_COMMANDS_H

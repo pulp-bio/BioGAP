@@ -95,5 +95,8 @@
 #define CHANGE_TXPOWER_MMWAVE 50
 #define CHANGE_FPS_MMWAVE 51
 #define SET_BOARD_CONFIG 52
+/* Sense-Trigger, mirrored from core/connectivity_commands.h */
+#define START_SENSE_STREAMING 53
+#define STOP_SENSE_STREAMING 54
 
 #endif // BLE_COMMANDS_H

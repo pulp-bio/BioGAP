@@ -56,6 +56,7 @@
 #include "bsp/pwr_bsp.h"
 #include "core/command_dispatcher.h"
 #include "sd_card/sd_card_appl.h"
+#include "core/ble_preview.h"
 
 #include <nrfx_spim.h>
 #include <zephyr/device.h>
@@ -475,8 +476,13 @@ static void wulpus_forward_thread(void *a, void *b, void *c)
              * through dispatch_stream_data() (which sends identical bytes to
              * every destination) -- each transport's own send function is called
              * directly instead, same as the WIFI case already did. */
-            bool want_ble  = (communication_medium == BLE || communication_medium == SD_AND_BLE);
-            bool want_sd   = (communication_medium == SD || communication_medium == SD_AND_BLE);
+            /* SD_AND_BLE_PREVIEW: whole frame (all 4 chunks) or nothing,
+             * rate-limited + round-robin over tx_rx_id (SPI payload byte 1,
+             * same byte the GUI decodes) -- see core/ble_preview.h */
+            bool want_ble  = medium_has_ble(communication_medium) &&
+                             (communication_medium != SD_AND_BLE_PREVIEW ||
+                              ble_preview_pass_us_frame(m_rx_buf[base + 0].buffer[1], ts_us));
+            bool want_sd   = medium_has_sd(communication_medium);
             bool want_wifi = (communication_medium == WIFI) && wulpus_cfg_sent;
 
             if (want_ble) {

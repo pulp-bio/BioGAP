@@ -38,6 +38,8 @@ The BioGAP firmware uses a custom command protocol over the Nordic UART Service 
 | 49 | `CHANGE_IFGAIN_MMWAVE` | Set radar IF gain; takes one value byte (dB) |
 | 50 | `CHANGE_TXPOWER_MMWAVE` | Set radar TX power; takes one value byte (0-31) |
 | 51 | `CHANGE_FPS_MMWAVE` | Set radar frame rate; takes one value byte (fps) |
+| 53 | `START_SENSE_STREAMING` | Arm the Sense-Trigger SENSE input; `[1]` edge 1/2/3 (rising/falling/both), optional `[2]` TRIGGER level 1 = low / 2 = high (`CONFIG_SENSOR_SENSE_TRIGGER`) |
+| 54 | `STOP_SENSE_STREAMING` | Optional `[1]` TRIGGER level, then disarm SENSE and flush remaining events |
 
 The canonical list is [`ble/ble_commands.h`](../../Firmware/src_NRF/ble/ble_commands.h) — check it before
 assigning a new code, since several of the codes above only exist in
@@ -94,6 +96,7 @@ Streaming data packets are identified by their first byte (header):
 |--------|--------|---------|-----|
 | `0x55` | EEG/EMG (EXG) | `0xAA` | [Data Formats](./data_formats.md) |
 | `0x56` | IMU | `0x57` | [Data Formats](./data_formats.md) |
+| `0x58` | Sense-Trigger events | `0x59` | [Data Formats](./data_formats.md#sense-trigger-packet) |
 | `0x60` | mmWave radar | `0x61` | [Data Formats](./data_formats.md) |
 | `0x70` | PPG | `0x71` | [Data Formats](./data_formats.md) |
 | `0xAA` | Microphone | `0x55` | [Data Formats](./data_formats.md) |
