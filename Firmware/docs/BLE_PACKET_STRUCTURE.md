@@ -77,7 +77,7 @@ so a single stream can carry a mix (e.g. ExG + WULPUS) and be demuxed by header.
 | `0x10`–`0x13` | (metadata tail) | 211 | WULPUS PRO ultrasound chunk (4 = 1 frame) | device → host |
 | `0x60` | `0x61` | 244 | mmWave radar frame chunk (N = 1 frame) | device → host |
 | `0x70` | `0x71` | 211 | PPG data | device → host |
-| `0x58` | `0x59` | 205 | Sense-Trigger external sync events | device → host |
+| `0x58` | `0x59` | 211 | Sense-Trigger external sync events | device → host |
 | `0xFA` (250) | — | 105 | WULPUS MSP430 config | host → device |
 | `0xFB` (251) | — | 105 | WULPUS restart | host → device |
 | 12–54 | — | 1–12 | Command code | host → device |
@@ -449,8 +449,8 @@ Timestamps of edges on the SENSE input (P0.17) driven by an external system
 recording with the BioGAP streams. Unlike the other sensors this is an
 **event stream**: each packet carries a variable number of events.
 
-- **Header:** `0x58` (`SENSE_PCKT_HEADER`) · **Trailer:** `0x59` (`SENSE_PCKT_TAILER`, at byte 204)
-- **Total length:** 205 bytes (`SENSE_PCKT_SIZE`)
+- **Header:** `0x58` (`SENSE_PCKT_HEADER`) · **Trailer:** `0x59` (`SENSE_PCKT_TAILER`, at byte 210)
+- **Total length:** 211 bytes (`SENSE_PCKT_SIZE`), same as ExG / WULPUS chunks so it can share one fixed-size stream with them
 - **Events per packet:** up to 40 (`SENSE_EVTS_PER_PCKT`); count in byte 3
 - **Sent:** when full, after 100 ms (`SENSE_FLUSH_TIMEOUT_MS`) with at least one pending event, and on stop
 - **Firmware:** `sensors/sense_trigger/sense_trigger_appl.c`, `sensors/sense_trigger/sense_trigger_appl.h`
@@ -464,7 +464,8 @@ recording with the BioGAP streams. Unlike the other sensors this is an
 | 1-2 | Packet counter | uint16 LE |
 | 3 | Number of valid events N (0–40) | uint8 |
 | 4-203 | 40 event slots × 5 bytes (first N valid, rest zero) | see below |
-| 204 | Trailer (`0x59`) | uint8 |
+| 204-209 | Reserved (zero) | - |
+| 210 | Trailer (`0x59`) | uint8 |
 
 ### Event slot (5 bytes)
 

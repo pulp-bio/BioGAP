@@ -44,7 +44,7 @@
  * - Resolution: one cycle of the 32.768 kHz system clock (~30.5 µs)
  * - Wraps every 2^32 µs (~71.6 min), like the other packet timestamps
  *
- * ## Sense packet (SENSE_PCKT_SIZE = 205 bytes)
+ * ## Sense packet (SENSE_PCKT_SIZE = 211 bytes)
  *
  * | Byte    | Field                                   | Type      |
  * |---------|-----------------------------------------|-----------|
@@ -54,9 +54,12 @@
  * | 4-203   | 40 event slots, 5 bytes each:           |           |
  * |         |   +0..3 edge timestamp (µs)             | uint32 LE |
  * |         |   +4    pin level after the edge (0/1)  | uint8     |
- * | 204     | Trailer (SENSE_PCKT_TAILER, 0x59)       | uint8     |
+ * | 204-209 | Reserved, zero                          |           |
+ * | 210     | Trailer (SENSE_PCKT_TAILER, 0x59)       | uint8     |
  *
- * Only the first N slots are valid; the rest are zero. A packet is sent
+ * - Same 211 B as ExG / WULPUS BLE chunks: BioGUI reads fixed-size packets,
+ *   so a combined EMG+US+sense stream needs one packet size
+ * - Only the first N slots are valid; the rest are zero. A packet is sent
  * when full, after SENSE_FLUSH_TIMEOUT_MS without filling, and once more on
  * stop for any remaining events, so no event is held back indefinitely.
  *
@@ -100,8 +103,13 @@
 /** @brief Offset of the first event slot */
 #define SENSE_PCKT_EVT_OFF 4
 
-/** @brief Total sense packet size: header + counter + count + slots + trailer */
-#define SENSE_PCKT_SIZE (SENSE_PCKT_EVT_OFF + SENSE_EVTS_PER_PCKT * SENSE_EVT_SIZE + 1)
+/** @brief Zero padding before the trailer (pads the packet to 211 B) */
+#define SENSE_PCKT_RESERVED 6
+
+/** @brief Total sense packet size: header + counter + count + slots + reserved + trailer
+ *  - 211 B = EXG_PCK_LNGTH = WULPUS BLE chunk size */
+#define SENSE_PCKT_SIZE \
+  (SENSE_PCKT_EVT_OFF + SENSE_EVTS_PER_PCKT * SENSE_EVT_SIZE + SENSE_PCKT_RESERVED + 1)
 
 /**
  * @brief Max time a non-full packet is held before being sent (ms)

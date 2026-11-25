@@ -156,7 +156,7 @@ SENSE input, e.g. the sync output of an OptiTrack eSync2.
 | `0x55` | `0xAA` | EXG | 211 bytes | EEG/EMG (ADS1298) | 62.5 Hz |
 | `0x56` | `0x57` | IMU | 127 bytes | LIS2DUXS12 | 20 Hz |
 | `0xAA` | `0x55` | MIC | 136 bytes | PDM Microphone | 250 Hz |
-| `0x58` | `0x59` | SENSE | 205 bytes | Sense-Trigger external sync events | event-driven |
+| `0x58` | `0x59` | SENSE | 211 bytes | Sense-Trigger external sync events | event-driven |
 
 ## Timestamp
 

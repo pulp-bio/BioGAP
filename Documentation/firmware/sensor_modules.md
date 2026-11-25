@@ -373,7 +373,7 @@ outputs.
 3. On each edge, `sense_gpio_isr()` takes `k_cyc_to_us_floor32(k_cycle_get_32())`
    first, then queues `{timestamp, level}`. Timestamping in the ISR keeps
    thread scheduling latency (BLE/SD/WULPUS load) out of the sync timestamp.
-4. `sense_thread()` packs events into 205-byte packets (header `0x58`, up to
+4. `sense_thread()` packs events into 211-byte packets (header `0x58`, up to
    40 events) and sends them through `dispatch_stream_data()` when full, or
    after 100 ms with at least one pending event.
 5. `STOP_SENSE_STREAMING` `[54, (trigger)]`: drives TRIGGER first, disarms
