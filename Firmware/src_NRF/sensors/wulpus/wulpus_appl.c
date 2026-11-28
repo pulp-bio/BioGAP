@@ -176,6 +176,8 @@ static volatile bool msp_conf_received = false;
 static volatile bool wulpus_active     = false;
 /** Set by the SPI thread while it reads the 4 transfers of a frame. */
 static volatile bool spi_frame_in_progress = false;
+/** Host streaming session open: set by START, cleared by STOP. */
+static volatile bool wulpus_session_open = false;
 
 /*
  * Write position for BLE-fragmented MSP430 config assembly.
@@ -376,6 +378,18 @@ static void wulpus_ble_thread(void *a, void *b, void *c)
         //LOG_INF("WULPUS BLE ready, processing frames");
         while (current_buffer != buffer_counter) {
             int base = current_buffer * WULPUS_NUMBER_OF_XFERS;
+
+            /* After STOP the host's trailing restart package re-arms the link so
+             * the MSP430 can see it, and the restarted MSP430 keeps handshaking:
+             * those frames carry no data, so don't send them over the air. */
+            if (!wulpus_session_open) {
+                buffer_content--;
+                current_buffer++;
+                if (current_buffer == WULPUS_MAX_FRAMES) {
+                    current_buffer = 0;
+                }
+                continue;
+            }
 
             /* Per-frame metadata at the front of every chunk (mirrored), matching
              * the ExG/MIC/PPG layout: counter (u16 LE) + microsecond timestamp
@@ -717,10 +731,16 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len)
     }
 }
 
+void wulpus_start(void)
+{
+    wulpus_session_open = true;
+}
+
 void wulpus_stop(void)
 {
-    wulpus_active     = false;
-    msp_conf_received = false;
+    wulpus_session_open = false;
+    wulpus_active       = false;
+    msp_conf_received   = false;
 
     gpio_pin_set_dt(&host_link_rdy, 0);
 
