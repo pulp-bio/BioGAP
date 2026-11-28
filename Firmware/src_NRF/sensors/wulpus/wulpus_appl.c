@@ -406,9 +406,9 @@ static void wulpus_ble_thread(void *a, void *b, void *c)
             }
             int base = current_buffer * WULPUS_NUMBER_OF_XFERS;
 
-            /* After STOP the host's trailing restart package re-arms the link so
-             * the MSP430 can see it, and the restarted MSP430 keeps handshaking:
-             * those frames carry no data, so don't send them over the air. */
+            /* Frames still queued or in flight at STOP, and the MSP430's
+             * handshake frames if no restart package followed the STOP (with one,
+             * the reader already drops them), are not sent over the air. */
             if (!wulpus_session_open) {
                 current_buffer = (current_buffer + 1) % WULPUS_MAX_FRAMES;
                 continue;
