@@ -174,6 +174,8 @@ static uint16_t wulpus_frame_counter = 0;
  *============================================================================*/
 static volatile bool msp_conf_received = false;
 static volatile bool wulpus_active     = false;
+/** Set by the SPI thread while it reads the 4 transfers of a frame. */
+static volatile bool spi_frame_in_progress = false;
 
 /*
  * Write position for BLE-fragmented MSP430 config assembly.
@@ -259,6 +261,7 @@ static void wulpus_spi_thread(void *a, void *b, void *c)
 
     while (1) {
         k_sem_take(&wulpus_data_rdy_sem, K_FOREVER);
+        spi_frame_in_progress = true;
 
         /* Timestamp frame acquisition here (≈ first sample), not at BLE-forward
          * time, so the ring-buffer queueing delay doesn't skew it. Stored for
@@ -295,6 +298,7 @@ static void wulpus_spi_thread(void *a, void *b, void *c)
                 LOG_ERR("SPIM xfer %d timeout", i);
             }
         }
+        spi_frame_in_progress = false;
 
         /* Frame complete – advance write pointer */
         buffer_content++;
@@ -689,6 +693,15 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len)
     current_buffer = 0;
     buffer_content = 0;
 
+    /* HOST_DATA_RDY is edge-triggered and its edges are ignored while inactive.
+     * After a stop the MSP430 keeps it HIGH until the frame it raised it for is
+     * read, so no new edge comes and both sides would wait forever: that pending
+     * frame has to be read here. Sampled before the link goes up (a level seen
+     * later may be a fresh edge the ISR already handles) and not during a read
+     * still in flight from before the stop. */
+    bool data_rdy_pending = !wulpus_active && !spi_frame_in_progress &&
+                            gpio_pin_get_dt(&host_data_rdy) > 0;
+
     msp_conf_received = true;
     wulpus_active     = true;
 
@@ -697,6 +710,11 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len)
 
     LOG_INF("WULPUS config package complete (tx_buf filled %u/%u) – HOST_LINK_RDY HIGH",
             (unsigned)m_tx_write_pos, (unsigned)WULPUS_BYTES_PER_XFER);
+
+    if (data_rdy_pending) {
+        LOG_INF("WULPUS: HOST_DATA_RDY already high – reading pending frame");
+        k_sem_give(&wulpus_data_rdy_sem);
+    }
 }
 
 void wulpus_stop(void)
