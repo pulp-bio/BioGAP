@@ -74,6 +74,12 @@ void wulpus_init(void);
 void wulpus_set_msp_config(const uint8_t *config, uint16_t len);
 
 /**
+ * @brief Open a host streaming session: frames are sent over BLE until
+ *        wulpus_stop(). Called on START_WULPUS_STREAMING.
+ */
+void wulpus_start(void);
+
+/**
  * @brief Stop WULPUS streaming and de-assert HOST_LINK_RDY.
  *
  * Clears the active flag so incoming HOST_DATA_RDY edges are ignored,
