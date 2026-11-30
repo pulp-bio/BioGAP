@@ -107,13 +107,16 @@ static uint32_t imu_fifo_overruns = 0;
  * - @p k = samples between this one and the newest one read (0 = newest)
  * - Newest sample: on average half a period before the read (it was taken
  *   anywhere within the last period)
- * - Older samples: one period (1/IMU_SAMPLE_RATE) earlier each
+ * - Older samples: one period earlier each, using the chip's actual ODR
+ *   (nominal IMU_SAMPLE_RATE corrected by FREQ_FINE)
  *
  * @param k Position counted back from the newest sample
  * @return Age in microseconds
  */
 static uint32_t imu_sample_age_us(uint32_t k) {
-  return (uint32_t)(((uint64_t)(2U * k + 1U) * 1000000U) / (2U * IMU_SAMPLE_RATE));
+  /* period_us = 1e9 / odr_mHz; age = (k + 0.5) * period */
+  return (uint32_t)(((uint64_t)(2U * k + 1U) * 1000000000ULL) /
+                    (2ULL * lsm6dsv16bx_actual_odr_mhz()));
 }
 
 /**

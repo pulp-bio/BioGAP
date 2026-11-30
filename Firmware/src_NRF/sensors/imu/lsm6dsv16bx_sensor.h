@@ -123,6 +123,18 @@ int lsm6dsv16bx_start_sampling(void);
  */
 int lsm6dsv16bx_stop_sampling(void);
 
+/**
+ * @brief Actual output data rate of this chip, in mHz
+ *
+ * - Nominal 480 Hz corrected by the chip's FREQ_FINE register (deviation of
+ *   the internal oscillator, 0.13 % per step), read in
+ *   lsm6dsv16bx_start_sampling()
+ * - E.g. 464000 for a chip ~3.3 % slow; 480000 before the first start
+ *
+ * @return Actual ODR in millihertz
+ */
+uint32_t lsm6dsv16bx_actual_odr_mhz(void);
+
 /*==============================================================================
  * Data Reading
  *============================================================================*/
