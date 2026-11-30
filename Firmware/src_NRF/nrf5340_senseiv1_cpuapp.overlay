@@ -125,3 +125,13 @@ dmic_dev: &pdm0 {
 &i2c1 {
     clock-frequency = <400000>;  /* 400 kHz */
 };
+
+/*
+ * I2C_A (i2c0) bus speed configuration: 400 kHz instead of the 100 kHz
+ * default. Devices: LSM6DSV16BX IMU, IS31FL3194 LED driver, MAX77654 PMIC
+ * (all fast-mode capable). The IMU drains its FIFO at 480 Hz x (accel +
+ * gyro) entries; at 100 kHz that alone would use ~90% of the bus.
+ */
+&i2c0 {
+    clock-frequency = <400000>;  /* 400 kHz */
+};
