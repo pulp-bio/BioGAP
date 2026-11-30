@@ -96,7 +96,11 @@
 #define CHANGE_FPS_MMWAVE 51
 #define SET_BOARD_CONFIG 52
 /* Sense-Trigger, mirrored from core/connectivity_commands.h */
-#define START_SENSE_STREAMING 53
-#define STOP_SENSE_STREAMING 54
+#define START_SENSE_STREAMING 57
+#define STOP_SENSE_STREAMING 58
+
+/* Combined EMG + IMU start/stop -- same values as core/connectivity_commands.h */
+#define START_EMG_IMU_STREAMING 53
+#define STOP_EMG_IMU_STREAMING 54
 
 #endif // BLE_COMMANDS_H

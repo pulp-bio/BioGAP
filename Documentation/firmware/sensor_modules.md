@@ -367,7 +367,7 @@ outputs.
 
 1. `sense_trigger_init()` (boot): TRIGGER output low, SENSE input with its
    callback registered and the interrupt disarmed.
-2. `START_SENSE_STREAMING` `[53, edge, (trigger)]`: discards stale events,
+2. `START_SENSE_STREAMING` `[57, edge, (trigger)]`: discards stale events,
    arms the SENSE interrupt on the selected edge, then drives TRIGGER if the
    trigger byte is present.
 3. On each edge, `sense_gpio_isr()` takes `k_cyc_to_us_floor32(k_cycle_get_32())`
@@ -376,7 +376,7 @@ outputs.
 4. `sense_thread()` packs events into 211-byte packets (header `0x58`, up to
    40 events) and sends them through `dispatch_stream_data()` when full, or
    after 100 ms with at least one pending event.
-5. `STOP_SENSE_STREAMING` `[54, (trigger)]`: drives TRIGGER first, disarms
+5. `STOP_SENSE_STREAMING` `[58, (trigger)]`: drives TRIGGER first, disarms
    SENSE, then waits until the remaining events are sent, before the SD
    session closes.
 
@@ -397,8 +397,8 @@ offline by matching its frame/sync events to `sense_ts`:
 ### OptiTrack eSync2 example
 
 - eSync2 input (record trigger) ← TRIGGER: in BioGUI enable "Trigger-based
-  recording" with active level High, so START sends `[53, edge, 2]` and STOP
-  sends `[54, 1]`, holding TRIGGER high exactly while BioGAP streams
+  recording" with active level High, so START sends `[57, edge, 2]` and STOP
+  sends `[58, 1]`, holding TRIGGER high exactly while BioGAP streams
 - eSync2 output (frame sync) → SENSE: select the edge matching the configured
   output polarity (rising for active-high pulses)
 

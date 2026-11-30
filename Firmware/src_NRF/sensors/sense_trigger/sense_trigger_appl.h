@@ -67,11 +67,11 @@
  *
  * Payload bytes are 1-based (never 0x00): a zero byte was found to make the
  * whole command vanish in the BLE dongle's serial bridge.
- * - START_SENSE_STREAMING (53): [53, edge, (trigger)]
+ * - START_SENSE_STREAMING (57): [57, edge, (trigger)]
  *   - edge: sense_edge_t (1 rising, 2 falling, 3 both); rising if omitted
  *   - trigger (optional): sense_trigger_level_t, applied after the SENSE
  *     input is armed, so the first external sync edge is not missed
- * - STOP_SENSE_STREAMING (54): [54, (trigger)]
+ * - STOP_SENSE_STREAMING (58): [58, (trigger)]
  *   - trigger (optional): applied before the last events are flushed
  */
 

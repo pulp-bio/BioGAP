@@ -81,11 +81,20 @@
  * chunk 2 during ultrasound streaming. */
 #define REQUEST_SYSTEM_STATUS 43
 
+/* Combined EMG + IMU start/stop, one sync barrier (like START_EEG_MIC_STREAMING).
+ * Used for the EMG + US + IMU setup: the host sends the WULPUS sequence
+ * (START_WULPUS_STREAMING + MSP430 packages) first, then this.
+ *   START: [53, ads_config(5)]   STOP: [54]
+ * The Sense-Trigger (OptiTrack sync) is the extension on 57/58. */
+#define START_EMG_IMU_STREAMING 53
+#define STOP_EMG_IMU_STREAMING 54
+
 /* Sense-Trigger (sensors/sense_trigger/): external sync I/O. 44-52 are taken
- * by mmWave/SET_BOARD_CONFIG (ble_commands.h). Payload bytes are 1-based,
- * never 0x00 -- see sense_trigger_appl.h. Sense packets use header 0x58. */
-#define START_SENSE_STREAMING 53
-#define STOP_SENSE_STREAMING 54
+ * by mmWave/SET_BOARD_CONFIG (ble_commands.h), 53/54 by EMG + IMU, 55/56
+ * left free. Payload bytes are 1-based, never 0x00 -- see
+ * sense_trigger_appl.h. Sense packets use header 0x58. */
+#define START_SENSE_STREAMING 57
+#define STOP_SENSE_STREAMING 58
 
 /* Deliberately NOT 250/251 (0xFA/0xFB): sensors/wulpus/wulpus_appl.c treats
  * those as protocol-internal "new config"/"restart" markers embedded in raw

@@ -529,8 +529,10 @@ characteristic, optionally followed by a config payload. Defined in
 | 49 | `CHANGE_IFGAIN_MMWAVE` | `[1]`: IF gain in dB | set radar IF gain |
 | 50 | `CHANGE_TXPOWER_MMWAVE` | `[1]`: 0–31 | set radar TX power |
 | 51 | `CHANGE_FPS_MMWAVE` | `[1]`: 25 / 50 / 100 / 150 / 200 | set radar frame rate |
-| 53 | `START_SENSE_STREAMING` | `[1]`: edge 1/2/3 (rising/falling/both, default 1); `[2]` optional TRIGGER level 1 = low, 2 = high | arm SENSE, then set TRIGGER |
-| 54 | `STOP_SENSE_STREAMING` | `[1]` optional TRIGGER level 1 = low, 2 = high | set TRIGGER, disarm SENSE, flush events |
+| 53 | `START_EMG_IMU_STREAMING` | `[1..5]`: ADS config | start EMG + IMU (synced); EMG + US + IMU: WULPUS sequence (41 …) first |
+| 54 | `STOP_EMG_IMU_STREAMING` | — | stop EMG + IMU |
+| 57 | `START_SENSE_STREAMING` | `[1]`: edge 1/2/3 (rising/falling/both, default 1); `[2]` optional TRIGGER level 1 = low, 2 = high | arm SENSE, then set TRIGGER |
+| 58 | `STOP_SENSE_STREAMING` | `[1]` optional TRIGGER level 1 = low, 2 = high | set TRIGGER, disarm SENSE, flush events |
 | *any other* | (unrecognised) | full payload | treated as raw WULPUS MSP430 config |
 
 ### mmWave command sequence (44–51)
@@ -558,7 +560,7 @@ configured, and otherwise stored and applied at the next `CONFIGURE_MMWAVE`; a
 configuration, so `CONFIGURE_MMWAVE` must be repeated after every
 `TURN_ON_MMWAVE`.
 
-### Sense-Trigger command sequence (53–54)
+### Sense-Trigger command sequence (57–58)
 
 Payload bytes are 1-based so a command never contains `0x00` (a zero byte was
 found to make the whole command vanish in the BLE dongle's serial bridge). The
@@ -567,10 +569,10 @@ record input) the host sends the active level on start and the idle level on
 stop:
 
 ```
-Peer → Device:  [53][1][2]            (START_SENSE_STREAMING, rising edge, TRIGGER high)
+Peer → Device:  [57][1][2]            (START_SENSE_STREAMING, rising edge, TRIGGER high)
 Device → Peer:  [0x58][cnt][N][ts,level × 40][0x59]   (sense events)
 ...
-Peer → Device:  [54][1]               (STOP_SENSE_STREAMING, TRIGGER low)
+Peer → Device:  [58][1]               (STOP_SENSE_STREAMING, TRIGGER low)
 ```
 
 On start SENSE is armed before TRIGGER is raised, so the first external sync

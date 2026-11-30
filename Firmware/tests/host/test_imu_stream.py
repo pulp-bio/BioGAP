@@ -12,6 +12,9 @@ Usage
     --console  optional alternative: firmware log on a serial port (only if the
                build logs to UART/USB)
     --static   board lies still: also check |acc| ~ 1 g and small gyro
+    --emg-imu  start EMG + IMU together with START_EMG_IMU_STREAMING [53, ads(5)]
+               / STOP [54] instead of IMU alone (33/34); also checks the EMG
+               stream (0x55, 211 B, 4 samples/packet) -- IMU under BLE load
 
 What it does
 ------------
@@ -58,6 +61,11 @@ ACC_MG_PER_LSB, GYRO_DPS_PER_LSB = 0.244, 0.070
 
 SET_BOARD_STATE = bytes([20, 1, 0])
 START_IMU, STOP_IMU = bytes([33]), bytes([34])
+
+# START_EMG_IMU_STREAMING + BioGUI's default ADS1298 config (500 Hz), STOP_EMG_IMU_STREAMING
+ADS_DEFAULT_CFG, EMG_FS_HZ = bytes([6, 0, 2, 4, 0]), 500.0
+START_EMG_IMU, STOP_EMG_IMU = bytes([53]) + ADS_DEFAULT_CFG, bytes([54])
+EXG_HEADER, EXG_TRAILER, EXG_PKT, EXG_SAMPLES_PER_PKT = 0x55, 0xAA, 211, 4
 
 
 class Console(threading.Thread):
@@ -111,8 +119,9 @@ class RttLog:
             self.lines = [f"<rtt log error: {e}>"]
 
 
-def record(port: str, duration: float) -> bytes:
+def record(port: str, duration: float, emg_imu: bool) -> bytes:
     """One start/record/stop cycle; returns the raw byte stream."""
+    start, stop = (START_EMG_IMU, STOP_EMG_IMU) if emg_imu else (START_IMU, STOP_IMU)
     with serial.Serial(port, 115200, timeout=0.05) as s:
         s.dtr, s.rts = True, True
         time.sleep(0.2)
@@ -120,13 +129,13 @@ def record(port: str, duration: float) -> bytes:
         s.write(SET_BOARD_STATE)
         s.flush()
         time.sleep(0.2)
-        s.write(START_IMU)
+        s.write(start)
         s.flush()
         data = bytearray()
         t_end = time.monotonic() + duration
         while time.monotonic() < t_end:
             data += s.read(65536)
-        s.write(STOP_IMU)
+        s.write(stop)
         s.flush()
         time.sleep(0.5)
         data += s.read(65536)
@@ -134,8 +143,11 @@ def record(port: str, duration: float) -> bytes:
 
 
 def parse(data: bytes):
-    """-> (counters, timestamps_us, acc_mg (N*19,3), gyro_dps (N*19,3), unparsed bytes)."""
-    cnt, ts, raw, unparsed, i, n = [], [], [], 0, 0, len(data)
+    """
+    -> (imu counters, imu timestamps_us, acc_mg (N*19,3), gyro_dps (N*19,3),
+        exg counters, exg timestamps_us, unparsed bytes)
+    """
+    cnt, ts, raw, ecnt, ets, unparsed, i, n = [], [], [], [], [], 0, 0, len(data)
     while i < n:
         if data[i] == IMU_HEADER and i + IMU_PKT <= n and data[i + IMU_PKT - 1] == IMU_TRAILER:
             p = data[i:i + IMU_PKT]
@@ -143,12 +155,17 @@ def parse(data: bytes):
             ts.append(int.from_bytes(p[3:7], "little"))
             raw.append(np.frombuffer(p[7:7 + SAMPLES_PER_PKT * 12], dtype=">i2").reshape(-1, 6))
             i += IMU_PKT
+        elif data[i] == EXG_HEADER and i + EXG_PKT <= n and data[i + EXG_PKT - 1] == EXG_TRAILER:
+            ecnt.append(int.from_bytes(data[i + 1:i + 3], "little"))
+            ets.append(int.from_bytes(data[i + 3:i + 7], "little"))
+            i += EXG_PKT
         else:
             unparsed += 1
             i += 1
     s = np.concatenate(raw) if raw else np.zeros((0, 6), np.int16)
     return (np.array(cnt, np.int64), np.array(ts, np.int64),
-            s[:, :3] * ACC_MG_PER_LSB, s[:, 3:] * GYRO_DPS_PER_LSB, unparsed)
+            s[:, :3] * ACC_MG_PER_LSB, s[:, 3:] * GYRO_DPS_PER_LSB,
+            np.array(ecnt, np.int64), np.array(ets, np.int64), unparsed)
 
 
 def check(name: str, ok: bool, detail: str, results: list) -> None:
@@ -156,9 +173,20 @@ def check(name: str, ok: bool, detail: str, results: list) -> None:
     print(f"  [{'PASS' if ok else 'FAIL'}] {name}: {detail}")
 
 
-def analyze(data: bytes, static: bool, odr_hz: float, tol: float, src: str) -> bool:
-    cnt, ts, acc, gyro, unparsed = parse(data)
+def analyze(data: bytes, static: bool, odr_hz: float, tol: float, src: str, emg_imu: bool) -> bool:
+    cnt, ts, acc, gyro, ecnt, ets, unparsed = parse(data)
     res: list[bool] = []
+    if emg_imu:
+        ok = len(ecnt) > 2
+        detail = f"{len(ecnt)} packets"
+        if ok:
+            egaps = int(((np.diff(ecnt) % 65536) != 1).sum())
+            edt = np.diff(ets) % (1 << 32)
+            erate = (len(ecnt) - 1) * EXG_SAMPLES_PER_PKT / (edt.sum() / 1e6)
+            # ADS1298 runs on its own oscillator: report, check loosely (+/- 3 %)
+            ok = egaps == 0 and abs(erate / EMG_FS_HZ - 1) < 0.03
+            detail += f", {egaps} counter gaps, {erate:.1f} Hz (nominal {EMG_FS_HZ:.0f})"
+        check("EMG stream (0x55)", ok, detail, res)
     check("packets received", len(cnt) > 0, f"{len(cnt)} packets, {len(acc)} samples, "
           f"{len(data)} B, unparsed {unparsed} B", res)
     if len(cnt) < 3:
@@ -195,6 +223,8 @@ def main() -> int:
     ap.add_argument("--duration", type=float, default=60.0, help="seconds per cycle (default 60)")
     ap.add_argument("--cycles", type=int, default=2, help="start/stop cycles (default 2)")
     ap.add_argument("--static", action="store_true", help="board lies still: check |acc| ~ 1 g")
+    ap.add_argument("--emg-imu", action="store_true",
+                    help="start EMG + IMU with opcode 53 (IMU under BLE load), also check EMG")
     ap.add_argument("--save", help="save raw stream of each cycle to <prefix>_<n>.bin")
     args = ap.parse_args()
 
@@ -210,7 +240,7 @@ def main() -> int:
     recordings = []
     for c in range(1, args.cycles + 1):
         print(f"cycle {c}/{args.cycles}: recording {args.duration:.0f} s on {args.port} ...", flush=True)
-        data = record(args.port, args.duration)
+        data = record(args.port, args.duration, args.emg_imu)
         if args.save:
             with open(f"{args.save}_{c}.bin", "wb") as f:
                 f.write(data)
@@ -242,7 +272,7 @@ def main() -> int:
 
     for c, data in enumerate(recordings, 1):
         print(f"cycle {c}/{len(recordings)}:")
-        all_ok &= analyze(data, args.static, odr_hz, tol, src)
+        all_ok &= analyze(data, args.static, odr_hz, tol, src, args.emg_imu)
 
     print(f"RESULT: {'PASS' if all_ok else 'FAIL'}")
     return 0 if all_ok else 1
