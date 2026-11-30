@@ -81,6 +81,18 @@ static const struct device *const i2c_dev = DEVICE_DT_GET(DT_ALIAS(i2ca));
 /** @brief Flag indicating if sensor has been initialized */
 static bool sensor_initialized = false;
 
+/**
+ * @brief FIFO entries waiting for their partner (accel <-> gyro)
+ *
+ * Accel and gyro of one time slot are separate FIFO entries with the same
+ * tag counter; a drain can end between the two, so the first one is kept
+ * here until the next drain.
+ */
+static lsm6dsv16bx_fifo_out_raw_t pending_xl;
+static lsm6dsv16bx_fifo_out_raw_t pending_gy;
+static bool pending_xl_valid = false;
+static bool pending_gy_valid = false;
+
 /*==============================================================================
  * Private Functions
  *============================================================================*/
@@ -104,6 +116,38 @@ static void lsm6dsv16bx_irq_callback(const struct device *dev, struct gpio_callb
  */
 static void lsm6dsv16bx_mdelay(uint32_t millisec) {
   k_msleep(millisec);
+}
+
+/** @brief Drop any half-paired FIFO entry (new session / after a flush) */
+static void fifo_pairing_reset(void) {
+  pending_xl_valid = false;
+  pending_gy_valid = false;
+}
+
+/** @brief Unpack 3 little-endian int16 axes from a FIFO data block */
+static void unpack_axes(const uint8_t data[6], int16_t out[3]) {
+  for (int axis = 0; axis < 3; axis++) {
+    out[axis] = (int16_t)((uint16_t)data[2 * axis] | ((uint16_t)data[2 * axis + 1] << 8));
+  }
+}
+
+/**
+ * @brief Read the FIFO level (entries) and the overrun flag
+ *
+ * Reads FIFO_STATUS1/2 directly: the ST driver's lsm6dsv16bx_fifo_status_get()
+ * masks the level to 5 bits (max 31), while DIFF_FIFO is 9 bits (max 511).
+ */
+static int fifo_status_read(uint16_t *level, bool *overrun) {
+  uint8_t buf[2];
+
+  if (lsm6dsv16bx_ctx.read_reg(lsm6dsv16bx_ctx.handle, LSM6DSV16BX_FIFO_STATUS1, buf, 2) != 0) {
+    return -EIO;
+  }
+
+  /* FIFO_STATUS2: bit0 = DIFF_FIFO[8], bit3 = FIFO_OVR_LATCHED, bit6 = FIFO_OVR_IA */
+  *level = (uint16_t)buf[0] | ((uint16_t)(buf[1] & 0x01U) << 8);
+  *overrun = (buf[1] & 0x48U) != 0U;
+  return 0;
 }
 
 /*==============================================================================
@@ -219,26 +263,52 @@ int lsm6dsv16bx_start_sampling(void) {
     return -EIO;
   }
 
-  /* Set DRDY mode to pulsed (interrupt mode) */
-  error = lsm6dsv16bx_data_ready_mode_set(&lsm6dsv16bx_ctx, LSM6DSV16BX_DRDY_PULSED);
+  /* FIFO instead of one DRDY interrupt per sample: the sensor buffers
+   * samples, so a reader delayed by other threads (BLE, SD, WULPUS) only
+   * reads later instead of losing samples. Bypass first to flush stale
+   * entries from a previous session. */
+  error = lsm6dsv16bx_fifo_mode_set(&lsm6dsv16bx_ctx, LSM6DSV16BX_BYPASS_MODE);
   if (error != 0) {
-    LOG_ERR("Error setting DRDY mode: %d", error);
+    LOG_ERR("Error flushing FIFO: %d", error);
     return -EIO;
   }
 
-  /* Route the accelerometer DRDY interrupt to INT1. The gyroscope runs at
-   * the same ODR, so each accelerometer DRDY also delivers a fresh gyro
-   * sample (both are read back-to-back with BDU enabled). */
+  error = lsm6dsv16bx_fifo_watermark_set(&lsm6dsv16bx_ctx, LSM6DSV16BX_FIFO_WTM_ENTRIES);
+  if (error != 0) {
+    LOG_ERR("Error setting FIFO watermark: %d", error);
+    return -EIO;
+  }
+
+  error = lsm6dsv16bx_fifo_xl_batch_set(&lsm6dsv16bx_ctx, LSM6DSV16BX_XL_BATCHED_AT_480Hz);
+  if (error != 0) {
+    LOG_ERR("Error setting accelerometer FIFO batch rate: %d", error);
+    return -EIO;
+  }
+
+  error = lsm6dsv16bx_fifo_gy_batch_set(&lsm6dsv16bx_ctx, LSM6DSV16BX_GY_BATCHED_AT_480Hz);
+  if (error != 0) {
+    LOG_ERR("Error setting gyroscope FIFO batch rate: %d", error);
+    return -EIO;
+  }
+
+  error = lsm6dsv16bx_fifo_mode_set(&lsm6dsv16bx_ctx, LSM6DSV16BX_STREAM_MODE);
+  if (error != 0) {
+    LOG_ERR("Error setting FIFO stream mode: %d", error);
+    return -EIO;
+  }
+
+  /* INT1 = FIFO watermark only (no per-sample DRDY) */
   lsm6dsv16bx_pin_int_route_t int_route = {0};
-  int_route.drdy_xl = 1;
+  int_route.fifo_th = 1;
   error = lsm6dsv16bx_pin_int1_route_set(&lsm6dsv16bx_ctx, int_route);
   if (error != 0) {
-    LOG_ERR("Error routing interrupt to INT1: %d", error);
+    LOG_ERR("Error routing FIFO watermark to INT1: %d", error);
     return -EIO;
   }
 
-  /* Clear any pending semaphore */
+  /* Clear any pending semaphore and half-paired entries */
   k_sem_reset(&lsm6dsv16bx_drdy_sem);
+  fifo_pairing_reset();
 
   /* Set ODRs last: this powers on both sensors and starts sampling */
   error = lsm6dsv16bx_xl_data_rate_set(&lsm6dsv16bx_ctx, LSM6DSV16BX_XL_ODR_AT_480Hz);
@@ -253,7 +323,8 @@ int lsm6dsv16bx_start_sampling(void) {
     return -EIO;
   }
 
-  LOG_INF("LSM6DSV16BX sampling started at 480 Hz (XL +/-8 g, GY +/-2000 dps)");
+  LOG_INF("LSM6DSV16BX sampling started at 480 Hz via FIFO (XL +/-8 g, GY +/-2000 dps, "
+          "watermark %d entries)", LSM6DSV16BX_FIFO_WTM_ENTRIES);
   return 0;
 }
 
@@ -277,6 +348,14 @@ int lsm6dsv16bx_stop_sampling(void) {
     LOG_ERR("Error powering down gyroscope: %d", error);
     return -EIO;
   }
+
+  /* Flush the FIFO so the next session does not start with old samples */
+  error = lsm6dsv16bx_fifo_mode_set(&lsm6dsv16bx_ctx, LSM6DSV16BX_BYPASS_MODE);
+  if (error != 0) {
+    LOG_ERR("Error flushing FIFO: %d", error);
+    return -EIO;
+  }
+  fifo_pairing_reset();
 
   LOG_INF("LSM6DSV16BX sampling stopped");
   return 0;
@@ -304,6 +383,75 @@ int lsm6dsv16bx_wait_data_ready(uint32_t timeout_ms) {
   }
 
   return ret;
+}
+
+int lsm6dsv16bx_fifo_read(lsm6dsv16bx_sample_t *out, uint16_t max_samples,
+                          uint16_t *n_samples, uint32_t *t_read_us, bool *overrun) {
+  uint16_t level;
+  int ret;
+
+  if (!sensor_initialized) {
+    return -ENODEV;
+  }
+
+  if (out == NULL || n_samples == NULL || t_read_us == NULL || overrun == NULL) {
+    return -EINVAL;
+  }
+
+  *n_samples = 0;
+  *t_read_us = k_cyc_to_us_floor32(k_cycle_get_32());
+
+  ret = fifo_status_read(&level, overrun);
+  if (ret != 0) {
+    LOG_ERR("Error reading FIFO status: %d", ret);
+    return ret;
+  }
+
+  /* Read only the entries present at t_read_us (keeps the caller's
+   * timestamp anchor valid); later ones go to the next drain */
+  for (uint16_t i = 0; i < level; i++) {
+    lsm6dsv16bx_fifo_out_raw_t entry;
+
+    if (lsm6dsv16bx_fifo_out_raw_get(&lsm6dsv16bx_ctx, &entry) != 0) {
+      LOG_ERR("Error reading FIFO entry %u/%u", i, level);
+      return -EIO;
+    }
+
+    if (entry.tag == LSM6DSV16BX_GY_NC_TAG) {
+      pending_gy = entry;
+      pending_gy_valid = true;
+    } else if (entry.tag == LSM6DSV16BX_XL_NC_TAG) {
+      pending_xl = entry;
+      pending_xl_valid = true;
+    } else {
+      continue; /* nothing else is batched */
+    }
+
+    if (!(pending_gy_valid && pending_xl_valid)) {
+      continue;
+    }
+
+    if (pending_gy.cnt != pending_xl.cnt) {
+      /* Partner of the older entry is missing (e.g. FIFO overrun):
+       * keep only the newest entry and wait for its partner */
+      if (entry.tag == LSM6DSV16BX_GY_NC_TAG) {
+        pending_xl_valid = false;
+      } else {
+        pending_gy_valid = false;
+      }
+      continue;
+    }
+
+    if (*n_samples < max_samples) {
+      unpack_axes(pending_xl.data, out[*n_samples].accel);
+      unpack_axes(pending_gy.data, out[*n_samples].gyro);
+      (*n_samples)++;
+    }
+    pending_gy_valid = false;
+    pending_xl_valid = false;
+  }
+
+  return 0;
 }
 
 int lsm6dsv16bx_read_accel_gyro(int16_t accel[3], int16_t gyro[3]) {
