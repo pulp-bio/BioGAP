@@ -93,6 +93,9 @@ static lsm6dsv16bx_fifo_out_raw_t pending_gy;
 static bool pending_xl_valid = false;
 static bool pending_gy_valid = false;
 
+/** @brief Actual 480 Hz ODR of this chip (mHz), from FREQ_FINE at start */
+static uint32_t actual_odr_mhz = 480000U;
+
 /*==============================================================================
  * Private Functions
  *============================================================================*/
@@ -323,9 +326,26 @@ int lsm6dsv16bx_start_sampling(void) {
     return -EIO;
   }
 
+  /* The internal oscillator deviates from nominal per chip: FREQ_FINE gives
+   * the deviation in steps of 0.13 % (two's complement). Used for sample
+   * spacing in timestamps; e.g. -26 -> ~464 Hz instead of 480 Hz. */
+  int8_t freq_fine = 0;
+  if (lsm6dsv16bx_odr_cal_reg_get(&lsm6dsv16bx_ctx, &freq_fine) == 0) {
+    actual_odr_mhz = (uint32_t)((int32_t)480000 + (int32_t)624 * freq_fine); /* 480000 * 0.0013 = 624 */
+  } else {
+    LOG_WRN("Could not read FREQ_FINE, assuming nominal 480 Hz");
+    actual_odr_mhz = 480000U;
+  }
+
   LOG_INF("LSM6DSV16BX sampling started at 480 Hz via FIFO (XL +/-8 g, GY +/-2000 dps, "
           "watermark %d entries)", LSM6DSV16BX_FIFO_WTM_ENTRIES);
+  LOG_INF("LSM6DSV16BX FREQ_FINE=%d -> actual ODR %u.%03u Hz", freq_fine,
+          actual_odr_mhz / 1000U, actual_odr_mhz % 1000U);
   return 0;
+}
+
+uint32_t lsm6dsv16bx_actual_odr_mhz(void) {
+  return actual_odr_mhz;
 }
 
 int lsm6dsv16bx_stop_sampling(void) {
