@@ -38,6 +38,8 @@ The BioGAP firmware uses a custom command protocol over the Nordic UART Service 
 | 49 | `CHANGE_IFGAIN_MMWAVE` | Set radar IF gain; takes one value byte (dB) |
 | 50 | `CHANGE_TXPOWER_MMWAVE` | Set radar TX power; takes one value byte (0-31) |
 | 51 | `CHANGE_FPS_MMWAVE` | Set radar frame rate; takes one value byte (fps) |
+| 53 | `START_EMG_IMU_STREAMING` | Start EMG + IMU together (sync barrier); payload: 5-byte ADS config. For EMG + US + IMU, send the WULPUS sequence (41 + MSP430 packages) first |
+| 54 | `STOP_EMG_IMU_STREAMING` | Stop EMG + IMU |
 
 The canonical list is [`ble/ble_commands.h`](../../Firmware/src_NRF/ble/ble_commands.h) — check it before
 assigning a new code, since several of the codes above only exist in
