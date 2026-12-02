@@ -55,7 +55,7 @@
 #define SD_ROOT_PATH      "/SD:/"
 #define SD_BASE_FILE_NAME "session_"
 #define SD_FILE_EXT       ".bin"
-#define SD_MAX_SESSIONS   100    /* Max session files before filenames wrap/run out. */
+#define SD_MAX_SESSIONS   10000  /* session_00 .. session_9999 (%02d = min. width) */
 #define PATH_MAX_LEN      260    /* Generous upper bound, matches Windows MAX_PATH. */
 
 /* Signaled once by sd_card_init() (sd_card_init.c) after a successful mount,

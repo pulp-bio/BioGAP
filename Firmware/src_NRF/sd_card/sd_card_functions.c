@@ -143,35 +143,60 @@ int sd_card_write(char const *const filename, char const *const data, size_t *si
 
 int sd_card_get_next_session_file(char *file_path, size_t file_path_size)
 {
+	/* One root-dir pass -> highest existing session_NN.bin, next = max + 1.
+	 * - was: fs_stat() per number from 0 (each a full dir scan), ~1.8 s
+	 *   with 84 files
+	 * - numbering stays chronological (gaps from deleted files are not
+	 *   reused) */
+	struct fs_dir_t dirp;
 	struct fs_dirent entry;
+	const size_t base_len = strlen(SD_BASE_FILE_NAME);
+	int next = 0;
 	int ret;
 
-	for (int session = 0; session < SD_MAX_SESSIONS; session++) {
-
-		snprintf(file_path,
-			 file_path_size,
-			 "%s%s%02d%s",
-			 SD_ROOT_PATH,
-			 SD_BASE_FILE_NAME,
-			 session,
-			 SD_FILE_EXT);
-
-		ret = fs_stat(file_path, &entry);
-
-		if (ret == -ENOENT) {
-			/* File does not exist -> this name is available */
-			LOG_INF("Next session file: %s", file_path);
-			return 0;
-		}
-
-		if (ret < 0) {
-			LOG_ERR("fs_stat failed for %s: %d", file_path, ret);
-			return ret;
-		}
-
-		/* File exists -> try the next number */
+	fs_dir_t_init(&dirp);
+	ret = fs_opendir(&dirp, SD_ROOT_PATH);
+	if (ret) {
+		LOG_ERR("Open SD card root dir failed: %d", ret);
+		return ret;
 	}
 
-	LOG_ERR("No free session filename available");
-	return -ENOSPC;
+	while (true) {
+		ret = fs_readdir(&dirp, &entry);
+		if (ret) {
+			LOG_ERR("Read SD card root dir failed: %d", ret);
+			fs_closedir(&dirp);
+			return ret;
+		}
+		if (entry.name[0] == 0) {
+			break;
+		}
+		if (entry.type != FS_DIR_ENTRY_FILE ||
+		    strncmp(entry.name, SD_BASE_FILE_NAME, base_len) != 0) {
+			continue;
+		}
+		/* "session_<digits>.bin" */
+		const char *p = entry.name + base_len;
+		int num = 0;
+		int digits = 0;
+		while (*p >= '0' && *p <= '9' && digits < 6) {
+			num = num * 10 + (*p - '0');
+			p++;
+			digits++;
+		}
+		if (digits > 0 && strcmp(p, SD_FILE_EXT) == 0 && num + 1 > next) {
+			next = num + 1;
+		}
+	}
+	fs_closedir(&dirp);
+
+	if (next >= SD_MAX_SESSIONS) {
+		LOG_ERR("No free session filename available");
+		return -ENOSPC;
+	}
+
+	snprintf(file_path, file_path_size, "%s%s%02d%s",
+		 SD_ROOT_PATH, SD_BASE_FILE_NAME, next, SD_FILE_EXT);
+	LOG_INF("Next session file: %s", file_path);
+	return 0;
 }

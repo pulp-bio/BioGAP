@@ -42,7 +42,7 @@ from test_imu_stream import (EXG_PKT, IMU_PKT, RttLog, START_EMG_IMU,  # noqa: E
 
 SET_BOARD_STATE = bytes([20, 1, 0])
 REPLY_HDR = 0x34
-REPLY_TIMEOUT_S = 6.0          # SD mount: 3 s settle + sd_card_init()
+REPLY_TIMEOUT_S = 10.0         # SD mount (first 52 only), same as BioGUI board_config.py
 RESULTS = {1: "OK", 2: "busy", 3: "HW missing / bring-up failed", 4: "not compiled in"}
 
 

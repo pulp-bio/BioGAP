@@ -125,7 +125,13 @@ static int sd_ensure_mounted(void) {
     return 0;
   }
 
-  k_msleep(3000); // let the SD card settle after power-up
+  /* Card settle after power-up: the shield 3V3 comes up with the board
+   * (S1, not fw-switched) -> only wait until 3 s after boot, not 3 s per
+   * request (52 reply must stay below the host's 10 s timeout). */
+  int64_t settle_ms = 3000 - k_uptime_get();
+  if (settle_ms > 0) {
+    k_msleep((int32_t)settle_ms);
+  }
 
   /* One-time mount + first-session-filename bring-up (sd_card_init.c).
    * Per-recording-session file open/close is handled separately, on
