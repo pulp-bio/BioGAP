@@ -429,6 +429,20 @@ static void wulpus_ble_thread(void *a, void *b, void *c)
             ble_packet[WULPUS_META_TS_OFF + 3]  = (uint8_t)(ts_us >> 24);
             wulpus_frame_counter++;
 
+#if !defined(CONFIG_WI_FI)
+            /* A frame is only usable with all four chunks. When the send queue
+             * cannot take them all, drop the whole frame here instead of losing
+             * single chunks to overflow, which would waste the link on frames
+             * the receiver must discard. The counter was still advanced, so
+             * the receiver sees the drop as a counter gap. Best effort, not a
+             * reservation: a producer in ISR context (ExG) can still take a
+             * slot before the last chunk. */
+            if (send_buffer_free() < WULPUS_NUMBER_OF_XFERS) {
+                current_buffer = (current_buffer + 1) % WULPUS_MAX_FRAMES;
+                continue;
+            }
+#endif
+
             ble_packet[0] = WULPUS_BLE_HDR_XFER_0;
             memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 0].buffer, WULPUS_BYTES_PER_XFER);
 
