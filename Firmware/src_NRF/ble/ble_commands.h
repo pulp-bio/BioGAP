@@ -94,6 +94,8 @@
 #define CHANGE_IFGAIN_MMWAVE 49
 #define CHANGE_TXPOWER_MMWAVE 50
 #define CHANGE_FPS_MMWAVE 51
+/* [52, medium, exg] -> reply [0x34, result, active_medium], see
+ * core/connectivity_commands.h */
 #define SET_BOARD_CONFIG 52
 /* Sense-Trigger, mirrored from core/connectivity_commands.h */
 #define START_SENSE_STREAMING 57

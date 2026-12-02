@@ -229,4 +229,7 @@ int sense_trigger_set(uint8_t level);
  */
 uint32_t sense_get_drop_count(void);
 
+/** @brief True while SENSE is armed or flushing (idle check, core/medium.c) */
+bool sense_is_streaming(void);
+
 #endif /* SENSE_TRIGGER_APPL_H */

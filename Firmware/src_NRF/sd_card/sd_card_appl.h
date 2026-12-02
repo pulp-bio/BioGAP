@@ -170,6 +170,9 @@ void sd_fill_test_stop(void);
 /** @brief Change the fill period while the test is running (or before starting it). */
 void sd_fill_test_set_period_ms(uint32_t period_ms);
 
+/** @brief True while the SD fill test runs (idle check, core/medium.c) */
+bool sd_fill_test_is_running(void);
+
 #if defined(CONFIG_NRF_SD)
 /**
  * @brief Call from every streaming command's START handler, before the

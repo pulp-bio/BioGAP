@@ -233,4 +233,7 @@ int mmWave_start_streaming(void);
  */
 int mmWave_stop_streaming(void);
 
+/** @brief True while radar frames are streamed (idle check, core/medium.c) */
+bool mmWave_is_streaming(void);
+
 #endif /* MMWAVE_APPL_H */

@@ -32,14 +32,13 @@
 /* Boot sequence only; the work lives in:
  * - core/board_init.c   PMIC/power, USB, GAP9, BLE start, debug GPIO, soft reset
  * - core/sensors_init.c nRF-side init of all compiled-in sensors
- * - core/medium.c       communication medium state + bring-up */
+ * - core/medium.c       communication medium (SET_BOARD_CONFIG, on demand) */
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/logging/log_ctrl.h>
 
 #include "core/board_init.h"
-#include "core/medium.h"
 #include "core/sensors_init.h"
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
@@ -73,10 +72,7 @@ int main(void) {
     return ret;
   }
 
-  ret = medium_boot_bringup();
-  if (ret != 0) {
-    return ret;
-  }
+  /* Medium: BLE at boot; SD/WiFi on demand via SET_BOARD_CONFIG (core/medium.c) */
 
   LOG_INF("Main thread started");
   while (1) {

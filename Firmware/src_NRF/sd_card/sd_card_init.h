@@ -42,8 +42,9 @@
  * Mounts the FAT filesystem over the SPI3-attached SD card (see
  * SENSEI_SD_Shield.overlay's zephyr,sdhc-spi-slot/zephyr,sdmmc-disk nodes --
  * this file never touches SPI directly, Zephyr's disk/fs subsystem does)
- * and pre-computes the first session filename. Call exactly once at boot
- * (see main.c) -- NOT per recording session. Per-session file open/close is
+ * and pre-computes the first session filename. Called on the first SD
+ * medium request (core/medium.c, SET_BOARD_CONFIG), until it succeeds --
+ * NOT per recording session. Per-session file open/close is
  * sd_card_session_start()/sd_card_session_stop() (sd_card_appl.h).
  *
  * @return 0 on success, negative errno on failure (no card, mount error).

@@ -252,3 +252,5 @@ static void dummy_sensor_streaming_thread(void *arg1, void *arg2, void *arg3) {
   K_THREAD_DEFINE(dummy_sensor_thread_id, DUMMY_SENSOR_THREAD_STACK_SIZE, dummy_sensor_streaming_thread,
   NULL, NULL, NULL, DUMMY_SENSOR_THREAD_PRIORITY, 0, 0);
 #endif
+
+bool dummy_sensor_is_streaming(void) { return dummy_sensor_state != DUMMY_SENSOR_STATE_IDLE; }

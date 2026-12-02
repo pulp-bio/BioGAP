@@ -25,16 +25,39 @@
  * limitations under the License.
  */
 
-/* Communication medium state + bring-up, moved out of main.c (no
- * behaviour change). */
+/* Runtime communication medium (SET_BOARD_CONFIG, 52).
+ * - BLE at every boot; BLE stays the control channel for BLE and SD media
+ * - SD / WiFi brought up on demand, from the BLE receive thread (blocking:
+ *   commands sent meanwhile stay queued in nus_rx_msgq)
+ * - streams pick up the medium per packet via dispatch_stream_data() */
 
 #include "core/medium.h"
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 
+#include "afe/ads_appl.h"
 #include "bsp/power/power.h"
-#include "core/command_dispatcher.h"
+#include "sd_card/sd_card_appl.h"
+#include "sensors/eeg/eeg_appl.h"
+#include "sensors/emg/emg_appl.h"
+#include "sensors/imu/imu_appl.h"
+#include "sensors/mic/mic_appl.h"
+#if defined(CONFIG_SENSOR_WULPUS)
+#include "sensors/wulpus/wulpus_appl.h"
+#endif
+#if defined(CONFIG_SENSOR_PPG_NEW)
+#include "sensors/ppg_new/ppg_new_appl.h"
+#endif
+#if defined(CONFIG_SENSOR_MMWAVE)
+#include "sensors/mmWave/mmWave_appl.h"
+#endif
+#if defined(CONFIG_SENSOR_SENSE_TRIGGER)
+#include "sensors/sense_trigger/sense_trigger_appl.h"
+#endif
+#if defined(CONFIG_DUMMY_SENSOR)
+#include "sensors/dummy_sensor/dummy_sensor_appl.h"
+#endif
 #if defined(CONFIG_WI_FI)
 #include "wifi_sd_shield/wifi_sd_shield_appl.h"
 #include "wifi_sd_shield/wifi_sd_shield_inits.h"
@@ -45,103 +68,191 @@
 
 LOG_MODULE_REGISTER(medium, LOG_LEVEL_INF);
 
-// Selection of desired communication medium
-data_save_medium communication_medium = NONE;
+/* BLE at boot, not persisted */
+data_save_medium communication_medium = BLE;
 
-int medium_boot_bringup(void) {
-  int ret = 0;
+/* Bring-up done this boot (pins stay claimed until reboot) */
+static bool sd_mounted;
+static bool wifi_up;
 
-  while (communication_medium == NONE) {
-    // stay here until we decide what type of communication medium we want to use (BLE, WiFi/SD, SD-only, BLE + SD)
-    // this is controlled by the command dispatcher
-    k_msleep(1);
+bool medium_streams_idle(void) {
+  /* EMG/EEG: state flag + ADS read mode (covers STARTING/STOPPING) */
+  if (emg_is_streaming() || eeg_is_streaming() || ads_get_function() == ADS_READ) {
+    return false;
+  }
+  if (imu_is_streaming() || mic_is_streaming()) {
+    return false;
+  }
+#if defined(CONFIG_SENSOR_WULPUS)
+  if (wulpus_is_streaming()) {
+    return false;
+  }
+#endif
+#if defined(CONFIG_SENSOR_PPG_NEW)
+  if (ppg_new_is_streaming()) {
+    return false;
+  }
+#endif
+#if defined(CONFIG_SENSOR_MMWAVE)
+  if (mmWave_is_streaming()) {
+    return false;
+  }
+#endif
+#if defined(CONFIG_SENSOR_SENSE_TRIGGER)
+  if (sense_is_streaming()) {
+    return false;
+  }
+#endif
+#if defined(CONFIG_DUMMY_SENSOR)
+  if (dummy_sensor_is_streaming()) {
+    return false;
+  }
+#endif
+#if defined(CONFIG_NRF_SD)
+  /* fill test + catch-all: any stream that opened an SD session */
+  if (sd_fill_test_is_running() || session_file_open) {
+    return false;
+  }
+#endif
+  return true;
+}
 
-    // just for now hard coded
-    communication_medium = SD_AND_BLE_PREVIEW; // hard-coded until biogui sends SET_BOARD_CONFIG (52)
-    nrf_shield_state.emg_enabled = true;
-    nrf_shield_state.eeg_enabled = false;
+#if defined(CONFIG_NRF_SD)
+/* Mount once per boot; retried on the next request if it failed (card
+ * inserted later). */
+static int sd_ensure_mounted(void) {
+  if (sd_mounted) {
+    return 0;
   }
 
-  switch (communication_medium) {
-  case BLE:
-    LOG_INF("Communication medium: BLE");
-    break;
-  case WIFI:
+  k_msleep(3000); // let the SD card settle after power-up
 
-    LOG_INF("Communication medium: WiFi/SD shield");
-    // Important, we need to power up the ExG shield before we can use the WiFi/SD shiled
+  /* One-time mount + first-session-filename bring-up (sd_card_init.c).
+   * Per-recording-session file open/close is handled separately, on
+   * each streaming START/STOP command (sd_card_stream_started()/
+   * sd_card_stream_stopped(), sd_card_appl.c). */
+  LOG_INF("Initializing SD card...");
+  int ret = sd_card_init();
+  if (ret != 0) {
+    LOG_ERR("SD card init failed: %d", ret);
+    return ret;
+  }
 
-    // ensure that either EMG or EEG shield is powered up (power sequencing is different)
-    if (nrf_shield_state.eeg_enabled && !nrf_shield_state.emg_enabled) {
-      LOG_INF("Powering EEG rails (VA1/VD1)");
-      ret = power_exg_on(0);
-      if (ret != 0) {
-        LOG_ERR("Failed to power EEG rails: %d", ret);
-        return ret;
-      }
-    }
-    if (nrf_shield_state.emg_enabled && !nrf_shield_state.eeg_enabled) {
-      LOG_INF("Powering EMG rails (VA0/VD0)");
-      ret = power_exg_on(1);
-      if (ret != 0) {
-        LOG_ERR("Failed to power EMG rails: %d", ret);
-        return ret;
-      }
-    }
-#if defined(CONFIG_WI_FI)
-    LOG_INF("Initializing Wi-Fi/SD shield...");
-    ret = wifi_sd_shield_cs_init();
-    if (ret != 0) {
-      LOG_ERR("Wi-Fi/SD shield initialization failed: %d", ret);
-      return ret;
-    }
-
-    ret = initial_handshake_nrf_esp();
-    if (ret != 0) {
-      LOG_ERR("Initial handshake with ESP32 failed: %d", ret);
-      return ret;
-    }
-
-    LOG_INF("Wi-Fi/SD shield initialized");
-#else
-    LOG_ERR("communication_medium=WIFI selected, but CONFIG_WI_FI is not compiled into this firmware");
-    return -ENOTSUP;
+  /* Let the write thread's main loop start; it still won't do anything
+   * until the first session file is actually opened. */
+  k_sem_give(&sd_card_start_sem);
+  sd_mounted = true;
+  return 0;
+}
 #endif
 
+#if defined(CONFIG_WI_FI)
+/* Former boot-time WiFi bring-up (main.c), unchanged; once per boot. */
+static int wifi_bringup_once(uint8_t exg) {
+  int ret;
+
+  if (wifi_up) {
+    return 0;
+  }
+
+  LOG_INF("Communication medium: WiFi/SD shield");
+  // Important, we need to power up the ExG shield before we can use the WiFi/SD shiled
+
+  // ensure that either EMG or EEG shield is powered up (power sequencing is different)
+  if (exg == BOARD_CFG_EXG_EEG) {
+    LOG_INF("Powering EEG rails (VA1/VD1)");
+    ret = power_exg_on(0);
+    if (ret != 0) {
+      LOG_ERR("Failed to power EEG rails: %d", ret);
+      return ret;
+    }
+  }
+  if (exg == BOARD_CFG_EXG_EMG) {
+    LOG_INF("Powering EMG rails (VA0/VD0)");
+    ret = power_exg_on(1);
+    if (ret != 0) {
+      LOG_ERR("Failed to power EMG rails: %d", ret);
+      return ret;
+    }
+  }
+
+  LOG_INF("Initializing Wi-Fi/SD shield...");
+  ret = wifi_sd_shield_cs_init();
+  if (ret != 0) {
+    LOG_ERR("Wi-Fi/SD shield initialization failed: %d", ret);
+    return ret;
+  }
+
+  ret = initial_handshake_nrf_esp();
+  if (ret != 0) {
+    LOG_ERR("Initial handshake with ESP32 failed: %d", ret);
+    return ret;
+  }
+
+  LOG_INF("Wi-Fi/SD shield initialized");
+  wifi_up = true;
+  return 0;
+}
+#endif
+
+uint8_t medium_set(uint8_t medium, uint8_t exg) {
+  if (!medium_streams_idle()) {
+    LOG_WRN("SET_BOARD_CONFIG refused: a stream is running");
+    return BOARD_CFG_RESULT_BUSY;
+  }
+  if (exg < BOARD_CFG_EXG_EMG || exg > BOARD_CFG_EXG_NONE) {
+    LOG_ERR("SET_BOARD_CONFIG: invalid exg %u", exg);
+    return BOARD_CFG_RESULT_NOT_COMPILED;
+  }
+
+  switch (medium) {
+  case BLE:
     break;
+
+  case WIFI:
+#if defined(CONFIG_WI_FI)
+    /* P0.14-16: SD SPIM3 vs ESP CS/DRDY/SD CS (shared pins) */
+    if (medium_has_sd(communication_medium) || sd_mounted) {
+      LOG_ERR("WiFi refused: SD shield active this boot (shared pins), reboot first");
+      return BOARD_CFG_RESULT_HW_FAIL;
+    }
+    if (wifi_bringup_once(exg) != 0) {
+      return BOARD_CFG_RESULT_HW_FAIL;
+    }
+    break;
+#else
+    LOG_ERR("WiFi requested, but CONFIG_WI_FI is not compiled into this firmware");
+    return BOARD_CFG_RESULT_NOT_COMPILED;
+#endif
 
   case SD:
   case SD_AND_BLE:
   case SD_AND_BLE_PREVIEW:
-    LOG_INF("Communication medium: %s",
-            communication_medium == SD         ? "SD shield" :
-            communication_medium == SD_AND_BLE ? "SD shield + BLE" :
-                                                 "SD shield + BLE preview");
-    k_msleep(3000); // wait a second to let the SD card settle after power-up
-
-    /* One-time mount + first-session-filename bring-up (sd_card_init.c).
-     * Per-recording-session file open/close is handled separately, on
-     * each streaming START/STOP command (sd_card_stream_started()/
-     * sd_card_stream_stopped(), sd_card_appl.c). */
-    LOG_INF("Initializing SD card...");
 #if defined(CONFIG_NRF_SD)
-
-    ret = sd_card_init();
-    if (ret != 0) {
-      LOG_ERR("SD card init failed: %d", ret);
-      //return ret;
+    if (communication_medium == WIFI || wifi_up) {
+      LOG_ERR("SD refused: WiFi shield active this boot (shared pins), reboot first");
+      return BOARD_CFG_RESULT_HW_FAIL;
     }
-    /* Let the write thread's main loop start; it still won't do anything
-     * until the first session file is actually opened. */
-
-    k_sem_give(&sd_card_start_sem);
-#endif
+    if (sd_ensure_mounted() != 0) {
+      return BOARD_CFG_RESULT_HW_FAIL;
+    }
     break;
+#else
+    LOG_ERR("SD requested, but CONFIG_NRF_SD is not compiled into this firmware");
+    return BOARD_CFG_RESULT_NOT_COMPILED;
+#endif
 
   default:
-    LOG_ERR("Invalid communication medium selected");
-    return -1;
+    LOG_ERR("SET_BOARD_CONFIG: invalid medium %u", medium);
+    return BOARD_CFG_RESULT_NOT_COMPILED;
   }
 
-  return 0;
+  communication_medium = (data_save_medium)medium;
+  LOG_INF("Communication medium: %s",
+          medium == BLE        ? "BLE" :
+          medium == WIFI       ? "WiFi/SD shield" :
+          medium == SD         ? "SD shield" :
+          medium == SD_AND_BLE ? "SD shield + BLE" :
+                                 "SD shield + BLE preview");
+  return BOARD_CFG_RESULT_OK;
 }

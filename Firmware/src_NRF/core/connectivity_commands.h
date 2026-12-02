@@ -81,6 +81,26 @@
  * chunk 2 during ultrasound streaming. */
 #define REQUEST_SYSTEM_STATUS 43
 
+/* Runtime communication medium (core/medium.c). Accepted only while idle.
+ *   [52, medium, exg]   exactly 3 bytes, all 1-based (0x00 vanishes in the dongle)
+ *     medium: data_save_medium below (1 BLE .. 5 SD + BLE preview)
+ *     exg:    BOARD_CFG_EXG_* (WiFi power sequencing only)
+ *   reply [0x34, result, active_medium] on the channel the command came from
+ *     result: BOARD_CFG_RESULT_*
+ * - default at boot: BLE (not persisted)
+ * - 0x34 is not a data header (check again when adding sensors) */
+#define SET_BOARD_CONFIG 52
+#define SET_BOARD_CONFIG_REPLY 0x34
+
+#define BOARD_CFG_EXG_EMG 1
+#define BOARD_CFG_EXG_EEG 2
+#define BOARD_CFG_EXG_NONE 3
+
+#define BOARD_CFG_RESULT_OK 1
+#define BOARD_CFG_RESULT_BUSY 2           /* a stream is running, nothing changed */
+#define BOARD_CFG_RESULT_HW_FAIL 3        /* HW missing / bring-up failed / SD-WiFi pin conflict */
+#define BOARD_CFG_RESULT_NOT_COMPILED 4   /* CONFIG_NRF_SD / CONFIG_WI_FI off, or invalid value */
+
 /* Combined EMG + IMU start/stop, one sync barrier (like START_EEG_MIC_STREAMING).
  * Used for the EMG + US + IMU setup: the host sends the WULPUS sequence
  * (START_WULPUS_STREAMING + MSP430 packages) first, then this.
@@ -89,8 +109,8 @@
 #define START_EMG_IMU_STREAMING 53
 #define STOP_EMG_IMU_STREAMING 54
 
-/* Sense-Trigger (sensors/sense_trigger/): external sync I/O. 44-52 are taken
- * by mmWave/SET_BOARD_CONFIG (ble_commands.h), 53/54 by EMG + IMU, 55/56
+/* Sense-Trigger (sensors/sense_trigger/): external sync I/O. 44-51 are taken
+ * by mmWave (ble_commands.h), 52 by SET_BOARD_CONFIG, 53/54 by EMG + IMU, 55/56
  * left free. Payload bytes are 1-based, never 0x00 -- see
  * sense_trigger_appl.h. Sense packets use header 0x58. */
 #define START_SENSE_STREAMING 57
@@ -126,8 +146,8 @@ typedef enum {
   SD_AND_BLE_PREVIEW = 5,
 } data_save_medium;
 
-/* Defined in main.c, set once at startup by the SET_BOARD_CONFIG handler
- * (command_dispatcher.c) after the GUI's first post-connection command. */
+/* Defined in core/medium.c: BLE at boot, changed only by SET_BOARD_CONFIG
+ * (medium_set()) while idle. */
 extern data_save_medium communication_medium;
 
 /* Transport membership per medium -- use these instead of comparing against

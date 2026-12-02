@@ -184,7 +184,8 @@ static void sd_card_write_thread(void *arg1, void *arg2, void *arg3) {
   ARG_UNUSED(arg3);
 
   LOG_INF("SD card write thread started");
-  /* Wait for sd_card_init() to confirm the card is mounted (main.c). */
+  /* Wait for sd_card_init() to confirm the card is mounted (core/medium.c,
+   * on the first SD medium request). */
   k_sem_take(&sd_card_start_sem, K_FOREVER);
 
   while (1) {
@@ -388,5 +389,9 @@ void sd_fill_test_set_period_ms(uint32_t period_ms) {
     k_timer_start(&sd_fill_test_timer, K_MSEC(sd_fill_test_period_ms), K_MSEC(sd_fill_test_period_ms));
   }
   LOG_INF("SD fill test period set to %u ms", sd_fill_test_period_ms);
+}
+
+bool sd_fill_test_is_running(void) {
+  return sd_fill_test_running;
 }
 

@@ -28,13 +28,30 @@
 #ifndef MEDIUM_H
 #define MEDIUM_H
 
+#include <stdbool.h>
+#include <stdint.h>
+
 #include "core/connectivity_commands.h"
 
 /**
- * @brief Boot-time medium selection + bring-up (SD settle/mount, WiFi
- * handshake). Medium still hard-coded here.
- * @return 0 on success, non-zero -> main() returns (as before the split).
+ * @brief True if no stream of any subsystem is running.
+ * - EMG/EEG (ADS), IMU, mic, WULPUS, PPG, mmWave, Sense, dummy, SD fill
+ *   test, open SD session
+ * - every new sensor must be added here (point of failure)
  */
-int medium_boot_bringup(void);
+bool medium_streams_idle(void);
+
+/**
+ * @brief SET_BOARD_CONFIG (52): switch the communication medium.
+ * - busy -> BOARD_CFG_RESULT_BUSY, nothing changed
+ * - SD*: mounts the card on demand (3 s settle + sd_card_init(), blocking)
+ * - WIFI: wifi_bringup_once(exg) (ExG rails + ESP handshake, blocking)
+ * - WIFI refused while SD is active/mounted and vice versa (shared pins)
+ * - same medium again -> OK at once
+ * @param medium data_save_medium wire value (1..5)
+ * @param exg    BOARD_CFG_EXG_* (WiFi power sequencing)
+ * @return BOARD_CFG_RESULT_*; communication_medium holds the active medium
+ */
+uint8_t medium_set(uint8_t medium, uint8_t exg);
 
 #endif // MEDIUM_H

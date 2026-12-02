@@ -39,8 +39,8 @@
 #include "sensors/dummy_sensor/dummy_sensor_appl.h"
 #include "sd_card/sd_card_appl.h"
 #include "core/ble_preview.h"
+#include "core/medium.h"
 
-nrf_shield_state_t nrf_shield_state = {false, false, false, false, false, false, false};  // Initialize all shields as disabled
 #if defined(CONFIG_WI_FI)
 #include "wifi_sd_shield/wifi_sd_shield_appl.h"
 #include "wifi_sd_shield/wifi_sd_shield_defs.h"
@@ -79,28 +79,25 @@ static inline void dispatch_to_sd(uint8_t *data, uint16_t size) {
 #endif
 }
 
+/* Command replies go back on the channel the command came from, never to SD:
+ * - BLE receive thread -> BLE (every medium, incl. WIFI: e.g. SET_BOARD_CONFIG)
+ * - else: ESP relay in WIFI mode, BLE otherwise
+ * Only stream data follows the medium (dispatch_stream_data()). */
 void dispatch_data(uint8_t *data, uint16_t size) {
-  switch (communication_medium) {
-  case BLE:
-    send_data_ble((char *)data, (int16_t)size);
-    break;
 #if defined(CONFIG_WI_FI)
-  case WIFI:
+  if (communication_medium == WIFI && k_current_get() != ble_receive_tid) {
     add_data_to_esp_send_buffer(data, size);
-    break;
-#endif
-  case SD:
-    dispatch_to_sd(data, size);
-    break;
-  case SD_AND_BLE:
-  case SD_AND_BLE_PREVIEW: /* responses are never thinned */
-    dispatch_to_sd(data, size);
-    send_data_ble((char *)data, (int16_t)size);
-    break;
-  default:
-    LOG_ERR("dispatch_data(): invalid or unsupported communication_medium %d", communication_medium);
-    break;
+    return;
   }
+#endif
+  send_data_ble((char *)data, (int16_t)size);
+}
+
+/* BLE leg of the SD+BLE media: skipped while disconnected, so a BLE drop
+ * costs nothing on the SD path (no per-packet send failures/log flood);
+ * the SD recording continues, STOP arrives after reconnecting. */
+static inline bool sd_medium_ble_leg_up(void) {
+  return ble_is_connected();
 }
 
 void dispatch_stream_data(uint8_t *data, uint16_t size) {
@@ -118,11 +115,13 @@ void dispatch_stream_data(uint8_t *data, uint16_t size) {
     break;
   case SD_AND_BLE:
     dispatch_to_sd(data, size);
-    add_data_to_send_buffer(data, size);
+    if (sd_medium_ble_leg_up()) {
+      add_data_to_send_buffer(data, size);
+    }
     break;
   case SD_AND_BLE_PREVIEW:
     dispatch_to_sd(data, size);
-    if (ble_preview_pass_stream(data, size)) {
+    if (sd_medium_ble_leg_up() && ble_preview_pass_stream(data, size)) {
       add_data_to_send_buffer(data, size);
     }
     break;
@@ -150,88 +149,22 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
   switch (cmd) {
   
 
-  case SET_BOARD_CONFIG:
-    LOG_DBG("======= SETTING BOARD CONFIG =======");
-    uint8_t shiled_active = data[1];        // This will encode the combinations of active shields 
-    uint8_t medium = data[2];
-    
-    LOG_DBG("Active shields: %d", shiled_active);
-
-    // Update the nrf_shield_state based on the active shields
-    switch (shiled_active) {
-
-      // maybe try to find something smarther for later. Also move this swith case somewhere else
-      case 0:
-        nrf_shield_state.emg_enabled = true;
-        nrf_shield_state.eeg_enabled = false;
-        nrf_shield_state.ppg_enabled = false;
-        nrf_shield_state.mmwave_enabled = false;
-        nrf_shield_state.wulpus_enabled = false;
-        nrf_shield_state.wifi_enabled = false;
-        nrf_shield_state.sd_enabled = false;
-        break;
-      case 1:
-        nrf_shield_state.emg_enabled = true;
-        nrf_shield_state.eeg_enabled = false;
-        nrf_shield_state.ppg_enabled = false;
-        nrf_shield_state.mmwave_enabled = false;
-        nrf_shield_state.wulpus_enabled = false;
-        nrf_shield_state.wifi_enabled = false;
-        nrf_shield_state.sd_enabled = false;
-        break;
-      case 2:
-        nrf_shield_state.emg_enabled = false;
-        nrf_shield_state.eeg_enabled = true;
-        nrf_shield_state.ppg_enabled = false;
-        nrf_shield_state.mmwave_enabled = false;
-        nrf_shield_state.wulpus_enabled = false;
-        nrf_shield_state.wifi_enabled = false;
-        nrf_shield_state.sd_enabled = false;
-        break;
-      case 3:
-        nrf_shield_state.emg_enabled = true;
-        nrf_shield_state.eeg_enabled = true;
-        nrf_shield_state.ppg_enabled = false;
-        nrf_shield_state.mmwave_enabled = false;
-        nrf_shield_state.wulpus_enabled = false;
-        nrf_shield_state.wifi_enabled = false;
-        nrf_shield_state.sd_enabled = false;
-        break;
-      default:
-        LOG_ERR("Invalid active shields: %d", shiled_active);
-        break;
-
+  /* [52, medium, exg] -> [0x34, result, active_medium], see core/medium.h.
+   * Exact length only: other lengths starting with 52 may be raw MSP430
+   * config fragments -> WULPUS (default:). */
+  case SET_BOARD_CONFIG: {
+    if (size != 3) {
+      goto not_a_command;
     }
-    switch (medium) {
-      case NONE:
-        communication_medium = NONE;
-        LOG_INF("Transmission medium set to NONE");
-        break;
-      case BLE:
-        communication_medium = BLE;
-        LOG_INF("Transmission medium set to BLE");
-        break;
-      case WIFI:
-        communication_medium = WIFI;
-        LOG_INF("Transmission medium set to WiFi/SD");
-        break;
-      case SD:
-        communication_medium = SD;
-        LOG_INF("Transmission medium set to SD card only");
-        break;
-      case SD_AND_BLE:
-        communication_medium = SD_AND_BLE;
-        LOG_INF("Transmission medium set to SD card and BLE");
-        break;
-      case SD_AND_BLE_PREVIEW:
-        communication_medium = SD_AND_BLE_PREVIEW;
-        LOG_INF("Transmission medium set to SD card + BLE preview");
-        break;
-      default:
-        LOG_ERR("Invalid transmission medium: %d", medium);
-        break;
-    }
+    LOG_INF("Ping SET_BOARD_CONFIG: medium %u, exg %u", data[1], data[2]);
+    uint8_t reply[3];
+    reply[1] = medium_set(data[1], data[2]);
+    reply[0] = SET_BOARD_CONFIG_REPLY;
+    reply[2] = (uint8_t)communication_medium;
+    LOG_INF("SET_BOARD_CONFIG result %u, active medium %u", reply[1], reply[2]);
+    dispatch_data(reply, sizeof(reply));
     break;
+  }
   case REQUEST_BATTERY_STATE:
     LOG_DBG("Ping REQUEST_BATTERY_STATE");
     size_t out_len = 0;
@@ -739,15 +672,19 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     memcpy(ads_config, data + 1, 5);
     LOG_INF("Received ADS configuration: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X", ads_config[0],
             ads_config[1], ads_config[2], ads_config[3], ads_config[4]);
-  #ifndef CONFIG_WI_FI
-    ble_reset_packet_counters(); /* Reset packet counters for new session */
-  #else
-    if (nrf_esp_comm_state != NRF_ESP_IDLE) {
-        LOG_INF("NRF-ESP communication state is not idle (current state: %d) - new streaming session may be delayed until current communication is complete.", nrf_esp_comm_state);
+    if (medium_has_ble(communication_medium)) {
+      ble_reset_packet_counters(); /* Reset packet counters for new session */
     }
-    nrf_esp_comm_state = SEND_TO_ESP; // Set state to allow sending data to ESP
+  #if defined(CONFIG_WI_FI)
+    if (communication_medium == WIFI) {
+      if (nrf_esp_comm_state != NRF_ESP_IDLE) {
+          LOG_INF("NRF-ESP communication state is not idle (current state: %d) - new streaming session may be delayed until current communication is complete.", nrf_esp_comm_state);
+      }
+      nrf_esp_comm_state = SEND_TO_ESP; // Set state to allow sending data to ESP
+    }
   #endif
     sync_begin(2);               /* Sync barrier for 2 subsystems (EMG + IMU) */
+    sd_card_stream_started();    /* one SD session count for the pair */
     imu_start_streaming();
     emg_start_streaming(&ads_config[0]);
     break;
@@ -759,10 +696,14 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     LOG_INF("Ping STOP_EMG_IMU_STREAMING");
     emg_stop_streaming();
     imu_stop_streaming();
-  #ifndef CONFIG_WI_FI
-    ble_print_packet_stats(); /* Print BLE packet stats */
-  #else
-    nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+    sd_card_stream_stopped();
+    if (medium_has_ble(communication_medium)) {
+      ble_print_packet_stats(); /* Print BLE packet stats */
+    }
+  #if defined(CONFIG_WI_FI)
+    else if (communication_medium == WIFI) {
+      nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+    }
   #endif
     sync_reset();             /* Clean up sync state */
     break;

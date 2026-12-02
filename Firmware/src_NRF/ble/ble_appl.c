@@ -55,7 +55,10 @@ K_MSGQ_DEFINE(nus_rx_msgq, sizeof(ble_nus_data_t), NUS_RX_QUEUE_SIZE, 4);
 #define BLE_SEND_STACK_SIZE 2048
 #define BLE_SEND_PRIORITY 5
 
-#define BLE_RECEIVE_STACK_SIZE 2048
+/* 4096, not 2048: SET_BOARD_CONFIG runs the SD mount (sd_card_init() ->
+ * disk_access_init()/fs_mount()) and the WiFi handshake in this thread --
+ * same margin as CONFIG_MAIN_STACK_SIZE, where that code ran before. */
+#define BLE_RECEIVE_STACK_SIZE 4096
 #define BLE_RECEIVE_PRIORITY 4
 
 ble_nus_data_t ble_data_available;

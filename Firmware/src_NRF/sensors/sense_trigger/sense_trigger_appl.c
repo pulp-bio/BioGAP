@@ -385,6 +385,10 @@ uint32_t sense_get_drop_count(void) {
   return (uint32_t)atomic_get(&sense_drop_count);
 }
 
+bool sense_is_streaming(void) {
+  return sense_state == SENSE_STATE_STREAMING || sense_state == SENSE_STATE_STOPPING;
+}
+
 /*==============================================================================
  * Thread
  *============================================================================*/
