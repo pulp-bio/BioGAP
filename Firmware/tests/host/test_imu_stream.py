@@ -119,12 +119,37 @@ class RttLog:
             self.lines = [f"<rtt log error: {e}>"]
 
 
+def wait_ready(s: serial.Serial, timeout_s: float = 20.0) -> float:
+    """
+    Poll REQUEST_SYSTEM_STATUS (43) until its 0x2B reply arrives
+    - JLinkRTTLogger resets the board on attach: commands sent before BLE
+      reconnects are lost
+    -> seconds waited, or -1 on timeout
+    """
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout_s:
+        s.reset_input_buffer()
+        s.write(bytes([43]))
+        s.flush()
+        t1 = time.monotonic()
+        buf = bytearray()
+        while time.monotonic() - t1 < 0.5:
+            buf += s.read(4096)
+            if 0x2B in buf:
+                time.sleep(0.3)
+                s.reset_input_buffer()
+                return time.monotonic() - t0
+    return -1.0
+
+
 def record(port: str, duration: float, emg_imu: bool) -> bytes:
     """One start/record/stop cycle; returns the raw byte stream."""
     start, stop = (START_EMG_IMU, STOP_EMG_IMU) if emg_imu else (START_IMU, STOP_IMU)
     with serial.Serial(port, 115200, timeout=0.05) as s:
         s.dtr, s.rts = True, True
         time.sleep(0.2)
+        t = wait_ready(s)
+        print(f"  board reachable over BLE after {t:.1f} s" if t >= 0 else "  board NOT reachable (no 0x2B)")
         s.reset_input_buffer()
         s.write(SET_BOARD_STATE)
         s.flush()
