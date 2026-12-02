@@ -153,34 +153,67 @@ static uint8_t m_tx_buf[WULPUS_BYTES_PER_XFER];
 
 /*==============================================================================
  * Ring buffer indices
- *   buffer_counter  – next write slot  (incremented by SPI thread)
- *   current_buffer  – next read slot   (incremented by BLE thread)
- *   buffer_content  – frames available
+ *   buffer_counter  – next write slot  (written only by the SPI thread)
+ *   current_buffer  – next read slot   (written only by the BLE/ESP thread)
+ *
+ * A new config/restart must not move these from the command thread: it can
+ * preempt either thread mid-frame. It bumps ring_gen instead; the SPI thread
+ * tags each frame with the generation current when its read starts, and the
+ * reader drops frames of an older generation.
  *============================================================================*/
 static volatile int buffer_counter = 0;
 static volatile int current_buffer = 0;
-static volatile int buffer_content = 0;
+static volatile uint32_t ring_gen = 0;
+/* Generation started by a config package (0xFA); 0 after a restart package
+ * (0xFB). Frames read after a restart are MSP430 handshakes, not data. */
+static volatile uint32_t data_gen = 0;
+static uint32_t m_frame_gen[WULPUS_MAX_FRAMES];
 
 /*
  * Per-frame BLE packet counter, written into each frame's padding tail
- * (mirrors the EEG/EMG packet counter). Reset in wulpus_set_msp_config()
- * whenever a new config/restart is received, so each streaming session
- * starts from 0 like the ExG counter.
+ * (mirrors the EEG/EMG packet counter). Reset by the reader at the first
+ * frame of a new generation, so each streaming session starts from 0 like
+ * the ExG counter.
  */
 static uint16_t wulpus_frame_counter = 0;
+
+/** Reader side (BLE/ESP thread): drop the frame at current_buffer if it was
+ *  read before the latest config/restart or after a restart package; reset
+ *  the frame counter at the first frame of a new generation. Returns true if
+ *  the frame is to be sent. */
+static bool wulpus_reader_take_frame(void)
+{
+    static uint32_t sent_gen;
+    uint32_t gen = m_frame_gen[current_buffer];
+
+    if (gen != ring_gen || gen != data_gen) {
+        current_buffer = (current_buffer + 1) % WULPUS_MAX_FRAMES;
+        return false;
+    }
+    if (gen != sent_gen) {
+        sent_gen = gen;
+        wulpus_frame_counter = 0;
+    }
+    return true;
+}
 
 /*==============================================================================
  * State flags
  *============================================================================*/
 static volatile bool msp_conf_received = false;
 static volatile bool wulpus_active     = false;
+/** Set by the SPI thread while it reads the 4 transfers of a frame. */
+static volatile bool spi_frame_in_progress = false;
+/** Host streaming session open: set by START, cleared by STOP. */
+static volatile bool wulpus_session_open = false;
 
 /*
  * Write position for BLE-fragmented MSP430 config assembly.
  * The WULPUS PRO dongle sends a 105-byte config split as two BLE NUS
  * notifications (64 + 41 bytes) because its nRF52 NUS MTU is 64 bytes.
  * A new config always starts with byte 0xFA (250) or 0xFB (251).
- * Continuation fragments start at other byte values and are appended.
+ * Continuation fragments start at other byte values and are appended while
+ * a package is incomplete.
  */
 static uint16_t m_tx_write_pos = 0;
 
@@ -259,11 +292,13 @@ static void wulpus_spi_thread(void *a, void *b, void *c)
 
     while (1) {
         k_sem_take(&wulpus_data_rdy_sem, K_FOREVER);
+        spi_frame_in_progress = true;
 
         /* Timestamp frame acquisition here (≈ first sample), not at BLE-forward
          * time, so the ring-buffer queueing delay doesn't skew it. Stored for
          * the slot being filled; the BLE thread reads it back per frame. */
         m_frame_ts[buffer_counter] = k_cyc_to_us_floor32(k_cycle_get_32());
+        m_frame_gen[buffer_counter] = ring_gen;
 
         for (int i = 0; i < WULPUS_NUMBER_OF_XFERS; i++) {
             nrfx_spim_xfer_desc_t xfer = NRFX_SPIM_XFER_TRX(
@@ -295,18 +330,14 @@ static void wulpus_spi_thread(void *a, void *b, void *c)
                 LOG_ERR("SPIM xfer %d timeout", i);
             }
         }
+        spi_frame_in_progress = false;
 
         /* Frame complete – advance write pointer */
-        buffer_content++;
-        if (buffer_content > WULPUS_MAX_FRAMES - 1) {
+        int next = (buffer_counter + 1) % WULPUS_MAX_FRAMES;
+        if (next == current_buffer) {
             LOG_WRN("WULPUS ring buffer overflow");
-            buffer_content = WULPUS_MAX_FRAMES - 1;
         }
-
-        buffer_counter++;
-        if (buffer_counter == WULPUS_MAX_FRAMES) {
-            buffer_counter = 0;
-        }
+        buffer_counter = next;
         //LOG_INF("WULPUS SPI done, give BLE ready sem");
         k_sem_give(&wulpus_ble_ready_sem);
     }
@@ -371,7 +402,18 @@ static void wulpus_ble_thread(void *a, void *b, void *c)
 
         //LOG_INF("WULPUS BLE ready, processing frames");
         while (current_buffer != buffer_counter) {
+            if (!wulpus_reader_take_frame()) {
+                continue;
+            }
             int base = current_buffer * WULPUS_NUMBER_OF_XFERS;
+
+            /* Frames still queued or in flight at STOP, and the MSP430's
+             * handshake frames if no restart package followed the STOP (with one,
+             * the reader already drops them), are not sent over the air. */
+            if (!wulpus_session_open) {
+                current_buffer = (current_buffer + 1) % WULPUS_MAX_FRAMES;
+                continue;
+            }
 
             /* Per-frame metadata at the front of every chunk (mirrored), matching
              * the ExG/MIC/PPG layout: counter (u16 LE) + microsecond timestamp
@@ -387,6 +429,20 @@ static void wulpus_ble_thread(void *a, void *b, void *c)
             ble_packet[WULPUS_META_TS_OFF + 2]  = (uint8_t)(ts_us >> 16);
             ble_packet[WULPUS_META_TS_OFF + 3]  = (uint8_t)(ts_us >> 24);
             wulpus_frame_counter++;
+
+#if !defined(CONFIG_WI_FI)
+            /* A frame is only usable with all four chunks. When the send queue
+             * cannot take them all, drop the whole frame here instead of losing
+             * single chunks to overflow, which would waste the link on frames
+             * the receiver must discard. The counter was still advanced, so
+             * the receiver sees the drop as a counter gap. Best effort, not a
+             * reservation: a producer in ISR context (ExG) can still take a
+             * slot before the last chunk. */
+            if (send_buffer_free() < WULPUS_NUMBER_OF_XFERS) {
+                current_buffer = (current_buffer + 1) % WULPUS_MAX_FRAMES;
+                continue;
+            }
+#endif
 
             ble_packet[0] = WULPUS_BLE_HDR_XFER_0;
             memcpy(&ble_packet[WULPUS_SPI_OFF], m_rx_buf[base + 0].buffer, WULPUS_BYTES_PER_XFER);
@@ -444,11 +500,7 @@ static void wulpus_ble_thread(void *a, void *b, void *c)
             #endif
 
 
-            buffer_content--;
-            current_buffer++;
-            if (current_buffer == WULPUS_MAX_FRAMES) {
-                current_buffer = 0;
-            }
+            current_buffer = (current_buffer + 1) % WULPUS_MAX_FRAMES;
         }
     }
 }
@@ -501,6 +553,9 @@ static void wulpus_esp_thread(void *a, void *b, void *c)
         k_sem_take(&wulpus_ble_ready_sem, K_FOREVER);
         //LOG_INF("rcv WULPUS BLE ready, processing frames");
         while (current_buffer != buffer_counter) {
+            if (!wulpus_reader_take_frame()) {
+                continue;
+            }
             int base = current_buffer * WULPUS_NUMBER_OF_XFERS;
 
             /* Per-frame metadata at the front of every chunk (mirrored), matching
@@ -547,11 +602,7 @@ static void wulpus_esp_thread(void *a, void *b, void *c)
                 add_data_to_esp_send_buffer(esp_packet, WULPUS_ESP_PACKET_SIZE);
             }
 
-            buffer_content--;
-            current_buffer++;
-            if (current_buffer == WULPUS_MAX_FRAMES) {
-                current_buffer = 0;
-            }
+            current_buffer = (current_buffer + 1) % WULPUS_MAX_FRAMES;
         }
     }
 }
@@ -665,7 +716,13 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len)
         LOG_INF("WULPUS wulpus_set_msp_config recv %u bytes - first byte is %d, last byte is %d", len, config[0], config[len - 1]);
         if (config[0] == 250 || config[0] == 251) {
             m_tx_write_pos = 0;
-            wulpus_frame_counter = 0;   /* new streaming session: reset counter */
+        } else if (m_tx_write_pos >= MSP_RESTART_PCK_LEN) {
+            /* A continuation with no package being assembled (e.g. a stray
+             * write right after STOP) would otherwise re-arm the link and the
+             * reader with the previous, stale package: the next START then
+             * forwards the MSP430's junk frames until the new restart. */
+            LOG_WRN("WULPUS: %u bytes outside a package ignored", (unsigned)len);
+            return;
         }
         uint16_t copy_len = MIN(len, (uint16_t)(WULPUS_BYTES_PER_XFER - m_tx_write_pos));
         memcpy(m_tx_buf + m_tx_write_pos, config, copy_len);
@@ -684,10 +741,18 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len)
         return;
     }
 
-    /* Reset ring buffer */
-    buffer_counter = 0;
-    current_buffer = 0;
-    buffer_content = 0;
+    /* New session: frames read before this point are dropped by the reader */
+    ring_gen++;
+    data_gen = (m_tx_buf[0] == 250) ? ring_gen : 0;
+
+    /* HOST_DATA_RDY is edge-triggered and its edges are ignored while inactive.
+     * After a stop the MSP430 keeps it HIGH until the frame it raised it for is
+     * read, so no new edge comes and both sides would wait forever: that pending
+     * frame has to be read here. Sampled before the link goes up (a level seen
+     * later may be a fresh edge the ISR already handles) and not during a read
+     * still in flight from before the stop. */
+    bool data_rdy_pending = !wulpus_active && !spi_frame_in_progress &&
+                            gpio_pin_get_dt(&host_data_rdy) > 0;
 
     msp_conf_received = true;
     wulpus_active     = true;
@@ -697,12 +762,23 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len)
 
     LOG_INF("WULPUS config package complete (tx_buf filled %u/%u) – HOST_LINK_RDY HIGH",
             (unsigned)m_tx_write_pos, (unsigned)WULPUS_BYTES_PER_XFER);
+
+    if (data_rdy_pending) {
+        LOG_INF("WULPUS: HOST_DATA_RDY already high – reading pending frame");
+        k_sem_give(&wulpus_data_rdy_sem);
+    }
+}
+
+void wulpus_start(void)
+{
+    wulpus_session_open = true;
 }
 
 void wulpus_stop(void)
 {
-    wulpus_active     = false;
-    msp_conf_received = false;
+    wulpus_session_open = false;
+    wulpus_active       = false;
+    msp_conf_received   = false;
 
     gpio_pin_set_dt(&host_link_rdy, 0);
 

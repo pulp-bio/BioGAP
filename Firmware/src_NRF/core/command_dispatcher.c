@@ -404,6 +404,7 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
       #endif
 
       wulpus_restart_rcv = true; // Set the flag to indicate that a restart command has been received
+      wulpus_start();
     #endif
     break;
 
