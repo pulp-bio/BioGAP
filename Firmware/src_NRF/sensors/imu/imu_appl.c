@@ -90,8 +90,8 @@ static uint8_t imu_sample_count = 0;
 /** @brief Flag indicating if IMU has been initialized */
 static bool imu_initialized = false;
 
-/** @brief Samples drained from the sensor FIFO in one read (whole FIFO fits) */
-static lsm6dsv16bx_sample_t imu_fifo_buf[LSM6DSV16BX_FIFO_MAX_SAMPLES];
+/** @brief Samples read from the sensor FIFO in one read (one IMU packet) */
+static lsm6dsv16bx_sample_t imu_fifo_buf[IMU_SAMPLES_PER_PACKET];
 
 /** @brief FIFO overruns in the current session (samples lost) */
 static uint32_t imu_fifo_overruns = 0;
@@ -103,7 +103,8 @@ static uint32_t imu_fifo_overruns = 0;
 /**
  * @brief Age of a FIFO sample relative to the FIFO read time (us)
  *
- * - @p k = samples between this one and the newest one read (0 = newest)
+ * - @p k = samples between this one and the newest one in the FIFO at the
+ *   read (0 = newest), including samples left in the FIFO for the next read
  * - Newest sample: on average half a period before the read (it was taken
  *   anywhere within the last period)
  * - Older samples: one period earlier each, using the chip's actual ODR
@@ -202,6 +203,7 @@ static void imu_streaming_thread(void *arg1, void *arg2, void *arg3) {
 
   int ret;
   uint16_t n_samples;
+  uint16_t samples_after;
   uint32_t t_read_us;
   bool overrun;
 
@@ -252,9 +254,12 @@ static void imu_streaming_thread(void *arg1, void *arg2, void *arg3) {
 
     LOG_INF("IMU streaming active at %u Hz", IMU_SAMPLE_RATE);
 
-    /* Streaming loop: drain the sensor FIFO on each watermark interrupt.
-     * Thread delays only postpone the drain; samples wait in the FIFO
-     * (up to ~0.5 s) instead of being overwritten. */
+    /* Streaming loop: one FIFO read per IMU packet. The watermark is
+     * 2 * IMU_SAMPLES_PER_PACKET entries, so each INT1 = one full packet:
+     * - every packet timestamp comes from its own read (no extrapolation
+     *   from an earlier read)
+     * - thread delays only postpone the read; samples wait in the FIFO
+     *   (up to ~0.5 s) instead of being overwritten */
     while (imu_keep_running) {
       ret = lsm6dsv16bx_wait_data_ready(IMU_READ_TIMEOUT);
       if (ret != 0 && ret != -EAGAIN) {
@@ -262,12 +267,18 @@ static void imu_streaming_thread(void *arg1, void *arg2, void *arg3) {
         break;
       }
 
-      /* Drain also on timeout (recovers a missed watermark edge). Repeat
-       * while a full watermark was found: INT1 only re-triggers once the
-       * level has dropped below the watermark. */
+      /* Read also on timeout (recovers a missed watermark edge; reads
+       * nothing if less than a packet is queued). Repeat while another
+       * full packet is queued: INT1 only re-triggers once the level has
+       * dropped below the watermark. */
       do {
-        ret = lsm6dsv16bx_fifo_read(imu_fifo_buf, LSM6DSV16BX_FIFO_MAX_SAMPLES,
-                                    &n_samples, &t_read_us, &overrun);
+        /* Normally a whole packet; only the rest of it if a previous read
+         * came up short (pairs dropped after an overrun), which realigns
+         * packets with reads */
+        uint16_t want = (uint16_t)(IMU_SAMPLES_PER_PACKET - imu_sample_count);
+
+        ret = lsm6dsv16bx_fifo_read(imu_fifo_buf, want, &n_samples, &samples_after,
+                                    &t_read_us, &overrun);
         if (ret != 0) {
           LOG_ERR("Failed to read IMU FIFO: %d", ret);
           break;
@@ -278,12 +289,14 @@ static void imu_streaming_thread(void *arg1, void *arg2, void *arg3) {
           LOG_WRN("IMU FIFO overrun, samples lost (%u this session)", imu_fifo_overruns);
         }
 
-        /* Oldest first; each sample gets its own estimated time */
+        /* Oldest first; each sample gets its own estimated time, counted
+         * back from the newest sample queued at the read */
         for (uint16_t i = 0; i < n_samples; i++) {
-          uint32_t ts_us = t_read_us - imu_sample_age_us((uint32_t)(n_samples - 1U - i));
+          uint32_t k = (uint32_t)(n_samples - 1U - i) + samples_after;
+          uint32_t ts_us = t_read_us - imu_sample_age_us(k);
           imu_packet_add_sample(imu_fifo_buf[i].accel, imu_fifo_buf[i].gyro, ts_us);
         }
-      } while (imu_keep_running && n_samples >= LSM6DSV16BX_FIFO_WTM_ENTRIES / 2);
+      } while (imu_keep_running && n_samples > 0 && samples_after >= IMU_SAMPLES_PER_PACKET);
     }
 
     /* Stop accelerometer + gyroscope sampling */

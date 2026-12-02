@@ -276,6 +276,8 @@ int lsm6dsv16bx_start_sampling(void) {
     return -EIO;
   }
 
+  /* Watermark register is 8 bit */
+  BUILD_ASSERT(LSM6DSV16BX_FIFO_WTM_ENTRIES <= 255, "IMU_SAMPLES_PER_PACKET too large for FIFO watermark");
   error = lsm6dsv16bx_fifo_watermark_set(&lsm6dsv16bx_ctx, LSM6DSV16BX_FIFO_WTM_ENTRIES);
   if (error != 0) {
     LOG_ERR("Error setting FIFO watermark: %d", error);
@@ -328,7 +330,7 @@ int lsm6dsv16bx_start_sampling(void) {
 
   /* The internal oscillator deviates from nominal per chip: FREQ_FINE gives
    * the deviation in steps of 0.13 % (two's complement). Used for sample
-   * spacing in timestamps; e.g. -26 -> ~464 Hz instead of 480 Hz. */
+   * spacing in timestamps; e.g. -24 -> ~465 Hz instead of 480 Hz. */
   int8_t freq_fine = 0;
   if (lsm6dsv16bx_odr_cal_reg_get(&lsm6dsv16bx_ctx, &freq_fine) == 0) {
     actual_odr_mhz = (uint32_t)((int32_t)480000 + (int32_t)624 * freq_fine); /* 480000 * 0.0013 = 624 */
@@ -405,16 +407,18 @@ int lsm6dsv16bx_wait_data_ready(uint32_t timeout_ms) {
   return ret;
 }
 
-int lsm6dsv16bx_fifo_read(lsm6dsv16bx_sample_t *out, uint16_t max_samples,
-                          uint16_t *n_samples, uint32_t *t_read_us, bool *overrun) {
+int lsm6dsv16bx_fifo_read(lsm6dsv16bx_sample_t *out, uint16_t want, uint16_t *n_samples,
+                          uint16_t *samples_after, uint32_t *t_read_us, bool *overrun) {
   uint16_t level;
+  uint16_t consumed = 0;
   int ret;
 
   if (!sensor_initialized) {
     return -ENODEV;
   }
 
-  if (out == NULL || n_samples == NULL || t_read_us == NULL || overrun == NULL) {
+  if (out == NULL || n_samples == NULL || samples_after == NULL || t_read_us == NULL ||
+      overrun == NULL) {
     return -EINVAL;
   }
 
@@ -427,13 +431,24 @@ int lsm6dsv16bx_fifo_read(lsm6dsv16bx_sample_t *out, uint16_t max_samples,
     return ret;
   }
 
-  /* Read only the entries present at t_read_us (keeps the caller's
-   * timestamp anchor valid); later ones go to the next drain */
-  for (uint16_t i = 0; i < level; i++) {
+  /* Entries queued at t_read_us: in the FIFO + an unpaired one held here */
+  uint16_t queued = level + (pending_xl_valid ? 1U : 0U) + (pending_gy_valid ? 1U : 0U);
+
+  /* All or nothing: a partial block would split an IMU packet over two
+   * reads (e.g. a read after a timeout, below the watermark) */
+  if (queued < 2U * want) {
+    *samples_after = queued / 2U;
+    return 0;
+  }
+
+  /* Read only entries present at t_read_us (keeps the caller's timestamp
+   * anchor valid), and stop once @p want samples are complete: the rest
+   * stays in the FIFO for the next read */
+  for (; consumed < level && *n_samples < want; consumed++) {
     lsm6dsv16bx_fifo_out_raw_t entry;
 
     if (lsm6dsv16bx_fifo_out_raw_get(&lsm6dsv16bx_ctx, &entry) != 0) {
-      LOG_ERR("Error reading FIFO entry %u/%u", i, level);
+      LOG_ERR("Error reading FIFO entry %u/%u", consumed, level);
       return -EIO;
     }
 
@@ -462,15 +477,16 @@ int lsm6dsv16bx_fifo_read(lsm6dsv16bx_sample_t *out, uint16_t max_samples,
       continue;
     }
 
-    if (*n_samples < max_samples) {
-      unpack_axes(pending_xl.data, out[*n_samples].accel);
-      unpack_axes(pending_gy.data, out[*n_samples].gyro);
-      (*n_samples)++;
-    }
+    unpack_axes(pending_xl.data, out[*n_samples].accel);
+    unpack_axes(pending_gy.data, out[*n_samples].gyro);
+    (*n_samples)++;
     pending_gy_valid = false;
     pending_xl_valid = false;
   }
 
+  /* Samples behind the returned ones: unread entries + a held half pair */
+  *samples_after = (uint16_t)((level - consumed + (pending_xl_valid ? 1U : 0U) +
+                               (pending_gy_valid ? 1U : 0U)) / 2U);
   return 0;
 }
 
