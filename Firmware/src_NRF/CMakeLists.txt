@@ -120,6 +120,9 @@ target_sources(app PRIVATE
     core/board_sync.c
     core/command_dispatcher.c
     core/ble_preview.c
+    core/board_init.c
+    core/sensors_init.c
+    core/medium.c
 
     # BSP
     bsp/pwr_bsp.c
