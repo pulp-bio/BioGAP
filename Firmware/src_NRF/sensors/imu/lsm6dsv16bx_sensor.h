@@ -51,6 +51,7 @@
 #include <stdint.h>
 
 #include "sensors/imu/driver/lsm6dsv16bx_reg.h"
+#include "sensors/imu/imu_appl.h" /* IMU_SAMPLES_PER_PACKET */
 
 /*==============================================================================
  * Configuration
@@ -63,11 +64,13 @@
  * @brief FIFO watermark in FIFO entries (1 entry = tag + one 3-axis sample)
  *
  * - Accel and gyro are batched separately -> 2 entries per 6-axis sample
- * - 32 entries = 16 samples = ~33 ms at 480 Hz between INT1 interrupts
+ * - 2 * IMU_SAMPLES_PER_PACKET entries = one IMU BLE packet: each
+ *   watermark read fills exactly one packet (19 samples = 38 entries,
+ *   ~41 ms at the actual ~465 Hz between INT1 interrupts)
  * - FIFO holds up to 511 entries (~255 samples, ~0.5 s at 480 Hz), so a
  *   reader delayed by other threads loses nothing up to that point
  */
-#define LSM6DSV16BX_FIFO_WTM_ENTRIES 32
+#define LSM6DSV16BX_FIFO_WTM_ENTRIES (2 * IMU_SAMPLES_PER_PACKET)
 
 /** @brief Max 6-axis samples the FIFO can hold (511 entries / 2, rounded up) */
 #define LSM6DSV16BX_FIFO_MAX_SAMPLES 256
@@ -107,7 +110,7 @@ int lsm6dsv16bx_sensor_init(void);
  * - Sets both ODRs to 480 Hz (high-performance mode)
  *
  * After calling this function, use lsm6dsv16bx_wait_data_ready() to wait
- * for the watermark, then lsm6dsv16bx_fifo_read() to drain the samples.
+ * for the watermark, then lsm6dsv16bx_fifo_read() to read the samples.
  *
  * @return 0 on success, negative error code on failure
  */
@@ -129,7 +132,8 @@ int lsm6dsv16bx_stop_sampling(void);
  * - Nominal 480 Hz corrected by the chip's FREQ_FINE register (deviation of
  *   the internal oscillator, 0.13 % per step), read in
  *   lsm6dsv16bx_start_sampling()
- * - E.g. 464000 for a chip ~3.3 % slow; 480000 before the first start
+ * - E.g. 465024 for FREQ_FINE = -24 (measured board); 480000 before the
+ *   first start
  *
  * @return Actual ODR in millihertz
  */
@@ -143,7 +147,7 @@ uint32_t lsm6dsv16bx_actual_odr_mhz(void);
  * @brief Wait for the FIFO watermark interrupt
  *
  * Blocks until the FIFO reaches LSM6DSV16BX_FIFO_WTM_ENTRIES (INT1), or
- * until the timeout expires. Drain with lsm6dsv16bx_fifo_read() in both
+ * until the timeout expires. Read with lsm6dsv16bx_fifo_read() in both
  * cases: a timeout read also recovers if a watermark edge was missed.
  *
  * @param timeout_ms Maximum time to wait in milliseconds
@@ -157,29 +161,34 @@ uint32_t lsm6dsv16bx_actual_odr_mhz(void);
 int lsm6dsv16bx_wait_data_ready(uint32_t timeout_ms);
 
 /**
- * @brief Drain the FIFO into complete 6-axis samples
+ * @brief Read a block of complete 6-axis samples from the FIFO
  *
- * - Reads the FIFO level once, then exactly that many entries (entries
- *   arriving meanwhile are left for the next call)
+ * - All or nothing: reads only if the FIFO holds at least @p want samples
+ *   (2 * @p want entries), else reads nothing and returns @p n_samples = 0
+ * - Reads entries only until @p want samples are complete: later entries
+ *   (e.g. the 39th, half of the next sample) stay in the FIFO for the next
+ *   call, since an entry read from the FIFO cannot be put back
  * - Pairs each accel entry with the gyro entry of the same time slot (FIFO
  *   tag counter); an unpaired entry is kept for the next call
+ * - Fewer than @p want samples only if pairs were dropped (FIFO overrun)
  * - Samples are returned oldest first
- * - Timestamping is up to the caller: the newest returned sample was taken
- *   on average half a sample period before @p t_read_us
+ * - Timestamping is up to the caller: returned sample i was taken
+ *   (n_samples - 1 - i + samples_after + 0.5) periods before @p t_read_us
  *
- * @param[out] out         Sample buffer
- * @param[in]  max_samples Capacity of @p out (use LSM6DSV16BX_FIFO_MAX_SAMPLES
- *                         to always drain the whole FIFO)
- * @param[out] n_samples   Number of samples written to @p out
- * @param[out] t_read_us   Time the FIFO level was read (us, same clock as
- *                         k_cyc_to_us_floor32(k_cycle_get_32()))
- * @param[out] overrun     True if the FIFO overflowed since the last read
- *                         (samples were lost)
+ * @param[out] out           Sample buffer, capacity >= @p want
+ * @param[in]  want          Samples to read (one IMU packet, or the rest of it)
+ * @param[out] n_samples     Number of samples written to @p out
+ * @param[out] samples_after Complete samples still queued behind the returned
+ *                           ones at @p t_read_us (left in the FIFO)
+ * @param[out] t_read_us     Time the FIFO level was read (us, same clock as
+ *                           k_cyc_to_us_floor32(k_cycle_get_32()))
+ * @param[out] overrun       True if the FIFO overflowed since the last read
+ *                           (samples were lost)
  *
  * @return 0 on success, negative error code on failure
  */
-int lsm6dsv16bx_fifo_read(lsm6dsv16bx_sample_t *out, uint16_t max_samples,
-                          uint16_t *n_samples, uint32_t *t_read_us, bool *overrun);
+int lsm6dsv16bx_fifo_read(lsm6dsv16bx_sample_t *out, uint16_t want, uint16_t *n_samples,
+                          uint16_t *samples_after, uint32_t *t_read_us, bool *overrun);
 
 /**
  * @brief Read one raw 6-axis sample
