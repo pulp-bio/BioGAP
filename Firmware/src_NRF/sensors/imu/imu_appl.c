@@ -204,6 +204,7 @@ static void imu_streaming_thread(void *arg1, void *arg2, void *arg3) {
   int ret;
   uint16_t n_samples;
   uint16_t samples_after;
+  uint16_t level_after;
   uint32_t t_read_us;
   bool overrun;
 
@@ -268,9 +269,11 @@ static void imu_streaming_thread(void *arg1, void *arg2, void *arg3) {
       }
 
       /* Read also on timeout (recovers a missed watermark edge; reads
-       * nothing if less than a packet is queued). Repeat while another
-       * full packet is queued: INT1 only re-triggers once the level has
-       * dropped below the watermark. */
+       * nothing if less than a packet is queued). Repeat while the FIFO is
+       * still at/above the watermark after a read: INT1 stays high there
+       * and the GPIO interrupt is edge-triggered, so stopping earlier means
+       * no new interrupt until IMU_READ_TIMEOUT (100 ms) and a standing
+       * backlog of 1-2 packets (seen as +80..180 ms IMU latency). */
       do {
         /* Normally a whole packet; only the rest of it if a previous read
          * came up short (pairs dropped after an overrun), which realigns
@@ -278,7 +281,7 @@ static void imu_streaming_thread(void *arg1, void *arg2, void *arg3) {
         uint16_t want = (uint16_t)(IMU_SAMPLES_PER_PACKET - imu_sample_count);
 
         ret = lsm6dsv16bx_fifo_read(imu_fifo_buf, want, &n_samples, &samples_after,
-                                    &t_read_us, &overrun);
+                                    &level_after, &t_read_us, &overrun);
         if (ret != 0) {
           LOG_ERR("Failed to read IMU FIFO: %d", ret);
           break;
@@ -296,7 +299,7 @@ static void imu_streaming_thread(void *arg1, void *arg2, void *arg3) {
           uint32_t ts_us = t_read_us - imu_sample_age_us(k);
           imu_packet_add_sample(imu_fifo_buf[i].accel, imu_fifo_buf[i].gyro, ts_us);
         }
-      } while (imu_keep_running && n_samples > 0 && samples_after >= IMU_SAMPLES_PER_PACKET);
+      } while (imu_keep_running && n_samples > 0 && level_after >= LSM6DSV16BX_FIFO_WTM_ENTRIES);
     }
 
     /* Stop accelerometer + gyroscope sampling */
