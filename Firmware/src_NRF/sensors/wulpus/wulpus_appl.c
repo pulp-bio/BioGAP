@@ -212,7 +212,8 @@ static volatile bool wulpus_session_open = false;
  * The WULPUS PRO dongle sends a 105-byte config split as two BLE NUS
  * notifications (64 + 41 bytes) because its nRF52 NUS MTU is 64 bytes.
  * A new config always starts with byte 0xFA (250) or 0xFB (251).
- * Continuation fragments start at other byte values and are appended.
+ * Continuation fragments start at other byte values and are appended while
+ * a package is incomplete.
  */
 static uint16_t m_tx_write_pos = 0;
 
