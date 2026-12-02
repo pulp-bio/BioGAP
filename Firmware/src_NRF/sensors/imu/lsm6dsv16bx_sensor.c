@@ -408,7 +408,8 @@ int lsm6dsv16bx_wait_data_ready(uint32_t timeout_ms) {
 }
 
 int lsm6dsv16bx_fifo_read(lsm6dsv16bx_sample_t *out, uint16_t want, uint16_t *n_samples,
-                          uint16_t *samples_after, uint32_t *t_read_us, bool *overrun) {
+                          uint16_t *samples_after, uint16_t *level_after, uint32_t *t_read_us,
+                          bool *overrun) {
   uint16_t level;
   uint16_t consumed = 0;
   int ret;
@@ -417,8 +418,8 @@ int lsm6dsv16bx_fifo_read(lsm6dsv16bx_sample_t *out, uint16_t want, uint16_t *n_
     return -ENODEV;
   }
 
-  if (out == NULL || n_samples == NULL || samples_after == NULL || t_read_us == NULL ||
-      overrun == NULL) {
+  if (out == NULL || n_samples == NULL || samples_after == NULL || level_after == NULL ||
+      t_read_us == NULL || overrun == NULL) {
     return -EINVAL;
   }
 
@@ -438,6 +439,7 @@ int lsm6dsv16bx_fifo_read(lsm6dsv16bx_sample_t *out, uint16_t want, uint16_t *n_
    * reads (e.g. a read after a timeout, below the watermark) */
   if (queued < 2U * want) {
     *samples_after = queued / 2U;
+    *level_after = level;
     return 0;
   }
 
@@ -487,6 +489,17 @@ int lsm6dsv16bx_fifo_read(lsm6dsv16bx_sample_t *out, uint16_t want, uint16_t *n_
   /* Samples behind the returned ones: unread entries + a held half pair */
   *samples_after = (uint16_t)((level - consumed + (pending_xl_valid ? 1U : 0U) +
                                (pending_gy_valid ? 1U : 0U)) / 2U);
+
+  /* Level now (incl. entries that arrived during the read): INT1 stays high
+   * while level >= watermark and the GPIO interrupt is edge-triggered, so
+   * the caller must keep reading until it drops below, or no new edge comes */
+  bool overrun_now = false;
+  ret = fifo_status_read(level_after, &overrun_now);
+  if (ret != 0) {
+    LOG_ERR("Error reading FIFO status: %d", ret);
+    return ret;
+  }
+  *overrun = *overrun || overrun_now;
   return 0;
 }
 

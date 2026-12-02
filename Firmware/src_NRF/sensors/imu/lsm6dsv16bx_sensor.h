@@ -180,6 +180,11 @@ int lsm6dsv16bx_wait_data_ready(uint32_t timeout_ms);
  * @param[out] n_samples     Number of samples written to @p out
  * @param[out] samples_after Complete samples still queued behind the returned
  *                           ones at @p t_read_us (left in the FIFO)
+ * @param[out] level_after   FIFO level (entries) at the end of the read, incl.
+ *                           entries that arrived meanwhile. INT1 stays high
+ *                           while this is >= LSM6DSV16BX_FIFO_WTM_ENTRIES and
+ *                           only its rising edge is seen: keep reading until
+ *                           it drops below, else the next watermark is missed
  * @param[out] t_read_us     Time the FIFO level was read (us, same clock as
  *                           k_cyc_to_us_floor32(k_cycle_get_32()))
  * @param[out] overrun       True if the FIFO overflowed since the last read
@@ -188,7 +193,8 @@ int lsm6dsv16bx_wait_data_ready(uint32_t timeout_ms);
  * @return 0 on success, negative error code on failure
  */
 int lsm6dsv16bx_fifo_read(lsm6dsv16bx_sample_t *out, uint16_t want, uint16_t *n_samples,
-                          uint16_t *samples_after, uint32_t *t_read_us, bool *overrun);
+                          uint16_t *samples_after, uint16_t *level_after, uint32_t *t_read_us,
+                          bool *overrun);
 
 /**
  * @brief Read one raw 6-axis sample
