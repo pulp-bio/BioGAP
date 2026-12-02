@@ -504,6 +504,47 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     imu_stop_streaming();
     break;
 
+  /* EMG + IMU together, released by one sync barrier (EMG waits on
+   * SYNC_SUBSYSTEM_EXG, IMU on SYNC_SUBSYSTEM_IMU). Payload = ADS config,
+   * as START_EMG_STREAMING. WULPUS keeps its own 41/42 sequence. */
+  case START_EMG_IMU_STREAMING:
+    /* Exact length only: an unknown-length payload starting with 53 may be a
+     * raw MSP430 config fragment -> keep forwarding it to WULPUS (default:) */
+    if (size != 6) {
+      goto not_a_command;
+    }
+    LOG_INF("Ping START_EMG_IMU_STREAMING");
+    memcpy(ads_config, data + 1, 5);
+    LOG_INF("Received ADS configuration: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X", ads_config[0],
+            ads_config[1], ads_config[2], ads_config[3], ads_config[4]);
+  #ifndef CONFIG_WI_FI
+    ble_reset_packet_counters(); /* Reset packet counters for new session */
+  #else
+    if (nrf_esp_comm_state != NRF_ESP_IDLE) {
+        LOG_INF("NRF-ESP communication state is not idle (current state: %d) - new streaming session may be delayed until current communication is complete.", nrf_esp_comm_state);
+    }
+    nrf_esp_comm_state = SEND_TO_ESP; // Set state to allow sending data to ESP
+  #endif
+    sync_begin(2);               /* Sync barrier for 2 subsystems (EMG + IMU) */
+    imu_start_streaming();
+    emg_start_streaming(&ads_config[0]);
+    break;
+
+  case STOP_EMG_IMU_STREAMING:
+    if (size != 1) {
+      goto not_a_command; /* see START_EMG_IMU_STREAMING */
+    }
+    LOG_INF("Ping STOP_EMG_IMU_STREAMING");
+    emg_stop_streaming();
+    imu_stop_streaming();
+  #ifndef CONFIG_WI_FI
+    ble_print_packet_stats(); /* Print BLE packet stats */
+  #else
+    nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+  #endif
+    sync_reset();             /* Clean up sync state */
+    break;
+
   /* The case labels themselves are conditional, not just their bodies: without
    * the radar, opcodes 44-51 must keep falling through to default:, which
    * forwards unrecognised payloads to the WULPUS MSP430 (a config blob may
@@ -571,6 +612,7 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
 #endif /* CONFIG_SENSOR_MMWAVE */
 
   default:
+  not_a_command:
     /*
      * Command code not recognised - treat the full payload as MSP430
      * configuration for the WULPUS dongle (which sends raw config bytes

@@ -489,6 +489,8 @@ characteristic, optionally followed by a config payload. Defined in
 | 49 | `CHANGE_IFGAIN_MMWAVE` | `[1]`: IF gain in dB | set radar IF gain |
 | 50 | `CHANGE_TXPOWER_MMWAVE` | `[1]`: 0–31 | set radar TX power |
 | 51 | `CHANGE_FPS_MMWAVE` | `[1]`: 25 / 50 / 100 / 150 / 200 | set radar frame rate |
+| 53 | `START_EMG_IMU_STREAMING` | `[1..5]`: ADS config | start EMG + IMU (synced); EMG + US + IMU: WULPUS sequence (41 …) first |
+| 54 | `STOP_EMG_IMU_STREAMING` | — | stop EMG + IMU |
 | *any other* | (unrecognised) | full payload | treated as raw WULPUS MSP430 config |
 
 ### mmWave command sequence (44–51)
