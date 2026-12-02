@@ -95,4 +95,8 @@
 #define CHANGE_TXPOWER_MMWAVE 50
 #define CHANGE_FPS_MMWAVE 51
 
+/* Combined EMG + IMU start/stop -- same values as core/connectivity_commands.h */
+#define START_EMG_IMU_STREAMING 53
+#define STOP_EMG_IMU_STREAMING 54
+
 #endif // BLE_COMMANDS_H

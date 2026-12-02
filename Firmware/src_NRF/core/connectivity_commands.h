@@ -79,6 +79,14 @@
  * chunk 2 during ultrasound streaming. */
 #define REQUEST_SYSTEM_STATUS 43
 
+/* Combined EMG + IMU start/stop, one sync barrier (like START_EEG_MIC_STREAMING).
+ * Used for the EMG + US + IMU setup: the host sends the WULPUS sequence
+ * (START_WULPUS_STREAMING + MSP430 packages) first, then this.
+ *   START: [53, ads_config(5)]   STOP: [54]
+ * 57/58 are reserved for the Sense-Trigger (OptiTrack sync) extension. */
+#define START_EMG_IMU_STREAMING 53
+#define STOP_EMG_IMU_STREAMING 54
+
 /* Deliberately NOT 250/251 (0xFA/0xFB): sensors/wulpus/wulpus_appl.c treats
  * those as protocol-internal "new config"/"restart" markers embedded in raw
  * MSP430 config bytes forwarded through the same dispatcher (see the
