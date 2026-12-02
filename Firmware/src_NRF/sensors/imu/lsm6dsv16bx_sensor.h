@@ -67,13 +67,13 @@
  * - 2 * IMU_SAMPLES_PER_PACKET entries = one IMU BLE packet: each
  *   watermark read fills exactly one packet (19 samples = 38 entries,
  *   ~41 ms at the actual ~465 Hz between INT1 interrupts)
- * - FIFO holds up to 511 entries (~255 samples, ~0.5 s at 480 Hz), so a
+ * - FIFO holds 256 entries (128 samples, ~0.27 s at ~465 Hz), so a
  *   reader delayed by other threads loses nothing up to that point
  */
 #define LSM6DSV16BX_FIFO_WTM_ENTRIES (2 * IMU_SAMPLES_PER_PACKET)
 
-/** @brief Max 6-axis samples the FIFO can hold (511 entries / 2, rounded up) */
-#define LSM6DSV16BX_FIFO_MAX_SAMPLES 256
+/** @brief Max 6-axis samples the FIFO can hold (256 entries / 2) */
+#define LSM6DSV16BX_FIFO_MAX_SAMPLES 128
 
 /** @brief One 6-axis sample (raw sensor units) */
 typedef struct {
