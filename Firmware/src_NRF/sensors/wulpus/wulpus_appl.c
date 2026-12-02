@@ -701,6 +701,13 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len)
         LOG_INF("WULPUS wulpus_set_msp_config recv %u bytes - first byte is %d, last byte is %d", len, config[0], config[len - 1]);
         if (config[0] == 250 || config[0] == 251) {
             m_tx_write_pos = 0;
+        } else if (m_tx_write_pos >= MSP_RESTART_PCK_LEN) {
+            /* A continuation with no package being assembled (e.g. a stray
+             * write right after STOP) would otherwise re-arm the link and the
+             * reader with the previous, stale package: the next START then
+             * forwards the MSP430's junk frames until the new restart. */
+            LOG_WRN("WULPUS: %u bytes outside a package ignored", (unsigned)len);
+            return;
         }
         uint16_t copy_len = MIN(len, (uint16_t)(WULPUS_BYTES_PER_XFER - m_tx_write_pos));
         memcpy(m_tx_buf + m_tx_write_pos, config, copy_len);
