@@ -80,7 +80,8 @@ so a single stream can carry a mix (e.g. ExG + WULPUS) and be demuxed by header.
 | `0x58` | `0x59` | 211 | Sense-Trigger external sync events | device → host |
 | `0xFA` (250) | — | 105 | WULPUS MSP430 config | host → device |
 | `0xFB` (251) | — | 105 | WULPUS restart | host → device |
-| 12–54 | — | 1–12 | Command code | host → device |
+| 12–58 | — | 1–12 | Command code | host → device |
+| `0x34` (52) | — | 3 | `SET_BOARD_CONFIG` reply `[0x34, result, active_medium]` | device → host |
 | 14/17/28/29 | `0xAA` | 4 / 7 | Status / version response | device → host |
 | `0x2B` (43) | `0xAA` | 21 | Extended system-status response | device → host |
 
@@ -529,6 +530,7 @@ characteristic, optionally followed by a config payload. Defined in
 | 49 | `CHANGE_IFGAIN_MMWAVE` | `[1]`: IF gain in dB | set radar IF gain |
 | 50 | `CHANGE_TXPOWER_MMWAVE` | `[1]`: 0–31 | set radar TX power |
 | 51 | `CHANGE_FPS_MMWAVE` | `[1]`: 25 / 50 / 100 / 150 / 200 | set radar frame rate |
+| 52 | `SET_BOARD_CONFIG` | `[1]` medium 1 BLE / 2 WiFi / 3 SD / 4 SD + BLE / 5 SD + BLE preview; `[2]` ExG 1 EMG / 2 EEG / 3 none; exactly 3 bytes | → `[0x34, result, active_medium]`; result 1 OK / 2 busy / 3 HW missing or bring-up failed / 4 not compiled in; only while idle, BLE at boot |
 | 53 | `START_EMG_IMU_STREAMING` | `[1..5]`: ADS config | start EMG + IMU (synced); EMG + US + IMU: WULPUS sequence (41 …) first |
 | 54 | `STOP_EMG_IMU_STREAMING` | — | stop EMG + IMU |
 | 57 | `START_SENSE_STREAMING` | `[1]`: edge 1/2/3 (rising/falling/both, default 1); `[2]` optional TRIGGER level 1 = low, 2 = high | arm SENSE, then set TRIGGER |

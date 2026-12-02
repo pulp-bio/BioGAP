@@ -38,6 +38,7 @@ The BioGAP firmware uses a custom command protocol over the Nordic UART Service 
 | 49 | `CHANGE_IFGAIN_MMWAVE` | Set radar IF gain; takes one value byte (dB) |
 | 50 | `CHANGE_TXPOWER_MMWAVE` | Set radar TX power; takes one value byte (0-31) |
 | 51 | `CHANGE_FPS_MMWAVE` | Set radar frame rate; takes one value byte (fps) |
+| 52 | `SET_BOARD_CONFIG` | Select the communication medium, only while idle; payload `[1]` medium 1 BLE / 2 WiFi / 3 SD / 4 SD + BLE / 5 SD + BLE preview, `[2]` ExG 1 EMG / 2 EEG / 3 none (WiFi power sequencing); exactly 3 bytes. Reply `[0x34, result, active_medium]`, result 1 OK / 2 busy (stream running) / 3 HW missing or bring-up failed / 4 not compiled in. BLE at every boot |
 | 53 | `START_EMG_IMU_STREAMING` | Start EMG + IMU together (sync barrier); payload: 5-byte ADS config. For EMG + US + IMU, send the WULPUS sequence (41 + MSP430 packages) first |
 | 54 | `STOP_EMG_IMU_STREAMING` | Stop EMG + IMU |
 | 57 | `START_SENSE_STREAMING` | Arm the Sense-Trigger SENSE input; `[1]` edge 1/2/3 (rising/falling/both), optional `[2]` TRIGGER level 1 = low / 2 = high (`CONFIG_SENSOR_SENSE_TRIGGER`) |
