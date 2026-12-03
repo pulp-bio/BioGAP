@@ -1,0 +1,25 @@
+/*
+ * Copyright (c) 2026 ETH Zurich and University of Bologna
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Devicetree overlay for the RADAR-ONLY image. Applied on top of
+ * overlays/mmwave.overlay by CMakeLists.txt when configuring with
+ * -DMMWAVE_ONLY=ON.
+ *
+ * The board DTS (sensei-sdk) marks spi_a (SPIM4) and spi_b (SPIM2) as
+ * "reserved": BioGAP drives both buses with raw nrfx (spi/spi_a.c,
+ * wulpus_appl.c), so Zephyr's generic SPI driver must not instantiate a
+ * device for them once anything turns CONFIG_SPI on (e.g. the SD shield).
+ *
+ * The radar-only image is the one exception: CONFIG_MMWAVE_ZEPHYR_SPI hands
+ * SPIM4 to Zephyr's SPI driver, spi_a.c steps aside, and
+ * sensors/mmWave/mmWave_spi_zephyr.c reaches the bus through
+ * SPI_DT_SPEC_GET(DT_NODELABEL(bgt60)), which needs a Zephyr device for the
+ * parent bus. Without this overlay the link fails with
+ * "__device_dts_ord_<N> undeclared" (N = spi@a000). With an SDK whose board
+ * DTS still has spi_a "okay" this overlay changes nothing.
+ */
+
+&spi_a {
+	status = "okay";
+};
