@@ -208,6 +208,10 @@ void add_data_to_send_buffer(uint8_t *data, uint16_t size) {
   }
 }
 
+uint32_t send_buffer_free(void) {
+  return k_msgq_num_free_get(&send_msgq);
+}
+
 
 /* Unconditional regardless of CONFIG_WI_FI: BLE must always be listening,
  * since communication_medium (the GUI's transport choice) is now a runtime

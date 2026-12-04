@@ -257,7 +257,7 @@ static void imu_streaming_thread(void *arg1, void *arg2, void *arg3) {
      * - every packet timestamp comes from its own read (no extrapolation
      *   from an earlier read)
      * - thread delays only postpone the read; samples wait in the FIFO
-     *   (up to ~0.5 s) instead of being overwritten */
+     *   (up to ~0.27 s) instead of being overwritten */
     while (imu_keep_running) {
       ret = lsm6dsv16bx_wait_data_ready(IMU_READ_TIMEOUT);
       if (ret != 0 && ret != -EAGAIN) {

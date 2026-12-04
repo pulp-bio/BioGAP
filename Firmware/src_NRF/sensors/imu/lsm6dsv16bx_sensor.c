@@ -40,6 +40,7 @@
 #include "sensors/imu/driver/lsm6dsv16bx_reg.h"
 
 #include <errno.h>
+#include <string.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/kernel.h>
@@ -92,6 +93,14 @@ static lsm6dsv16bx_fifo_out_raw_t pending_xl;
 static lsm6dsv16bx_fifo_out_raw_t pending_gy;
 static bool pending_xl_valid = false;
 static bool pending_gy_valid = false;
+
+/** @brief Bytes per FIFO word: tag + 3 axes x 2 bytes */
+#define FIFO_WORD_BYTES 7
+
+/** @brief One IMU packet's FIFO words (the watermark), read in one I2C burst */
+#define FIFO_BURST_BYTES (LSM6DSV16BX_FIFO_WTM_ENTRIES * FIFO_WORD_BYTES)
+
+static uint8_t fifo_burst_buf[FIFO_BURST_BYTES];
 
 /** @brief Actual 480 Hz ODR of this chip (mHz), from FREQ_FINE at start */
 static uint32_t actual_odr_mhz = 480000U;
@@ -446,13 +455,37 @@ int lsm6dsv16bx_fifo_read(lsm6dsv16bx_sample_t *out, uint16_t want, uint16_t *n_
   /* Read only entries present at t_read_us (keeps the caller's timestamp
    * anchor valid), and stop once @p want samples are complete: the rest
    * stays in the FIFO for the next read */
+  uint16_t buffered = 0;
+  uint16_t next = 0;
+
   for (; consumed < level && *n_samples < want; consumed++) {
     lsm6dsv16bx_fifo_out_raw_t entry;
 
-    if (lsm6dsv16bx_fifo_out_raw_get(&lsm6dsv16bx_ctx, &entry) != 0) {
-      LOG_ERR("Error reading FIFO entry %u/%u", consumed, level);
-      return -EIO;
+    if (next == buffered) {
+      /* One I2C burst for the words this packet still needs (a held half
+       * pair counts): the output address wraps from FIFO_DATA_OUT_Z_H back
+       * to FIFO_DATA_OUT_TAG, so a multi-word read pops several words */
+      uint16_t held = (pending_xl_valid ? 1U : 0U) + (pending_gy_valid ? 1U : 0U);
+
+      buffered = MIN((uint16_t)(2U * (want - *n_samples) - held), (uint16_t)(level - consumed));
+      next = 0;
+      if (lsm6dsv16bx_ctx.read_reg(lsm6dsv16bx_ctx.handle, LSM6DSV16BX_FIFO_DATA_OUT_TAG,
+                                   fifo_burst_buf, buffered * FIFO_WORD_BYTES) != 0) {
+        LOG_ERR("Error reading %u FIFO words at %u/%u", buffered, consumed, level);
+        return -EIO;
+      }
     }
+
+    /* Decoded as lsm6dsv16bx_fifo_out_raw_get() does: TAG_SENSOR = bits 7..3
+     * (0x01 gyro, 0x02 accel), TAG_CNT = bits 2..1, then 6 data bytes */
+    const uint8_t *word = &fifo_burst_buf[next++ * FIFO_WORD_BYTES];
+    uint8_t tag_sensor = word[0] >> 3;
+
+    entry.tag = (tag_sensor == 0x01U)   ? LSM6DSV16BX_GY_NC_TAG
+                : (tag_sensor == 0x02U) ? LSM6DSV16BX_XL_NC_TAG
+                                        : LSM6DSV16BX_FIFO_EMPTY;
+    entry.cnt = (word[0] >> 1) & 0x03U;
+    memcpy(entry.data, &word[1], 6);
 
     if (entry.tag == LSM6DSV16BX_GY_NC_TAG) {
       pending_gy = entry;

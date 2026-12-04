@@ -88,6 +88,8 @@ extern const k_tid_t ble_receive_tid;
 // Function prototypes
 void init_ble_comm(void);
 void add_data_to_send_buffer(uint8_t *data, uint16_t size);
+/** Number of packets the send buffer can still take. */
+uint32_t send_buffer_free(void);
 void add_data_to_receive_buffer(uint8_t *data);
 
 #endif // BLE_APPL_H

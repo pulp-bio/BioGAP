@@ -64,6 +64,9 @@
 #endif
 #if defined(CONFIG_NRF_SD)
 #include "sd_card/sd_card_init.h"
+#include <zephyr/device.h>
+#include <zephyr/drivers/gpio.h>
+#include <zephyr/init.h>
 #endif
 
 LOG_MODULE_REGISTER(medium, LOG_LEVEL_INF);
@@ -118,6 +121,36 @@ bool medium_streams_idle(void) {
 }
 
 #if defined(CONFIG_NRF_SD)
+/* SD chip select (SENSEI_SD_Shield: spi3 cs-gpios, P0.13). Zephyr's SPI
+ * driver configures it as an output (high, inactive) at boot. P0.13 is also
+ * QSPI IO0 to the base board's PSRAM, whose supply is off at idle, and a
+ * driven level there costs about 0.8 mA. Until an SD mount is requested the
+ * pin is an input with pull-up (card deselected, no measurable cost). The
+ * SPI driver only sets the pin's level per transfer, so it is made an output
+ * again right before the mount. Not done with CONFIG_WI_FI: there the QSPI
+ * link to the ESP32 uses the same pins. */
+#define SD_CS_RELEASE !IS_ENABLED(CONFIG_WI_FI) && DT_NODE_HAS_PROP(DT_NODELABEL(spi3), cs_gpios)
+#if SD_CS_RELEASE
+static const struct gpio_dt_spec sd_spi_cs = GPIO_DT_SPEC_GET_BY_IDX(DT_NODELABEL(spi3), cs_gpios, 0);
+
+static int sd_cs_set(gpio_flags_t flags) {
+  if (!gpio_is_ready_dt(&sd_spi_cs)) {
+    return -ENODEV;
+  }
+  return gpio_pin_configure_dt(&sd_spi_cs, flags);
+}
+
+/* APPLICATION level: after the SPI driver (POST_KERNEL) has set the pin up */
+static int sd_cs_release_at_boot(void) {
+  int ret = sd_cs_set(GPIO_INPUT | GPIO_PULL_UP);
+  if (ret != 0) {
+    LOG_WRN("SD CS release failed: %d", ret);
+  }
+  return 0;
+}
+SYS_INIT(sd_cs_release_at_boot, APPLICATION, 99);
+#endif
+
 /* Mount once per boot; retried on the next request if it failed (card
  * inserted later). */
 static int sd_ensure_mounted(void) {
@@ -137,10 +170,22 @@ static int sd_ensure_mounted(void) {
    * Per-recording-session file open/close is handled separately, on
    * each streaming START/STOP command (sd_card_stream_started()/
    * sd_card_stream_stopped(), sd_card_appl.c). */
+  int ret;
+#if SD_CS_RELEASE
+  ret = sd_cs_set(GPIO_OUTPUT_INACTIVE);
+  if (ret != 0) {
+    LOG_ERR("SD CS configure failed: %d", ret);
+    return ret;
+  }
+#endif
+
   LOG_INF("Initializing SD card...");
-  int ret = sd_card_init();
+  ret = sd_card_init();
   if (ret != 0) {
     LOG_ERR("SD card init failed: %d", ret);
+#if SD_CS_RELEASE
+    (void)sd_cs_set(GPIO_INPUT | GPIO_PULL_UP); /* idle again until the next try */
+#endif
     return ret;
   }
 
