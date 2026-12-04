@@ -20,11 +20,46 @@
 #include "bsp/pwr_bsp.h"
 #include "pwr/pwr_common.h"
 #include "max77654.h"
+#include "afe/ads_spi_hw.h"
 
 LOG_MODULE_REGISTER(power_bsp, LOG_LEVEL_INF);
 
 #define GPIO_NODE_ads1298_pwr DT_NODELABEL(gpio_ads1298_pwr)
 static const struct gpio_dt_spec gpio_p0_31_ads1298_pwr = GPIO_DT_SPEC_GET(GPIO_NODE_ads1298_pwr, gpios);
+
+/*
+ * Chip selects of devices that are off at idle. Every one of these lines costs
+ * about 1 mA while it is an output, whether driven high or low (PPK2, ExG
+ * shield, connected idle: 3.98 mA with the three lines below driven, 0.72 mA
+ * with them released). Zephyr's leds-gpio driver configures every pin in the
+ * board's gpio-leds groups as an output at boot, these included, so they are
+ * released here and driven again only while their device is in use.
+ */
+#if !IS_ENABLED(CONFIG_WI_FI)
+static const struct gpio_dt_spec idle_released_pins[] = {
+#if DT_NODE_EXISTS(DT_NODELABEL(gpio_nrf_esp_cs))
+    GPIO_DT_SPEC_GET(DT_NODELABEL(gpio_nrf_esp_cs), gpios),
+#endif
+#if DT_NODE_EXISTS(DT_NODELABEL(gpio_nrf_sd_cs))
+    GPIO_DT_SPEC_GET(DT_NODELABEL(gpio_nrf_sd_cs), gpios),
+#endif
+};
+#endif
+
+static int power_release_idle_pins(void) {
+    int err = ads_spi_cs_release(); /* ADS1298 is off until power_exg_on() */
+
+#if !IS_ENABLED(CONFIG_WI_FI)
+    /* No Wi-Fi/SD shield support in this image: its chip selects stay released. */
+    for (size_t i = 0; i < ARRAY_SIZE(idle_released_pins); i++) {
+        if (gpio_pin_configure_dt(&idle_released_pins[i], GPIO_DISCONNECTED) < 0) {
+            LOG_ERR("Release of %s pin %d failed", idle_released_pins[i].port->name, idle_released_pins[i].pin);
+            err = -EIO;
+        }
+    }
+#endif
+    return err;
+}
 
 int power_init(void) {
     // Enable ADS1298 power GPIO
@@ -37,13 +72,20 @@ int power_init(void) {
         LOG_ERR("ADS pwr GPIO init error");
         return -1;
     }
-    
+
+    if (power_release_idle_pins() < 0) {
+        LOG_WRN("Some idle chip selects could not be released");
+    }
+
     LOG_INF("Power BSP initialized");
     return 0;
 }
 
 int power_ads_off(void) {
     struct max77654_conf *pmic_conf = &pmic_h.conf;
+
+    // Stop driving the chip selects before the ADS loses its supply
+    ads_spi_cs_release();
 
     // Disable ADS1298 power
     if (gpio_pin_set_dt(&gpio_p0_31_ads1298_pwr, 0) < 0) {
@@ -78,6 +120,11 @@ int power_ads_on_unipolar(void) {
         return -1;
     }
 
+    // Drive the chip selects (deasserted) now that DVDD is on
+    if (ads_spi_cs_attach() < 0) {
+        return -1;
+    }
+
     // Switch on VA1, set to 3.0V for unipolar configuration
     pmic_conf->ldo_conf[1].mode = MAX77654_LDO_MODE_LDO;
     pmic_conf->ldo_conf[1].active_discharge = false;
@@ -93,6 +140,11 @@ int power_ads_on_bipolar(void) {
     // Enable ADS1298 power
     if (gpio_pin_set_dt(&gpio_p0_31_ads1298_pwr, 1) < 0) {
         LOG_ERR("ADS1298 power GPIO set error");
+        return -1;
+    }
+
+    // Drive the chip selects (deasserted) now that DVDD is on
+    if (ads_spi_cs_attach() < 0) {
         return -1;
     }
 

@@ -62,4 +62,25 @@ extern bool ads_initialized;
  */
 void ads_spim_transfer_complete(void);
 
+/**
+ * @brief Drive both ADS1298 chip selects (deasserted) while the ADS is powered
+ *
+ * Called by bsp/power/power.c right after the ADS supply is switched on.
+ *
+ * @return 0 on success, negative on error
+ */
+int ads_spi_cs_attach(void);
+
+/**
+ * @brief Release both ADS1298 chip selects (input, buffer disconnected)
+ *
+ * Called at boot and before the ADS supply is switched off. A chip-select
+ * left as an output at idle costs about 1 mA per line on BioGAP, driven high
+ * or low (measured with the PPK2, ExG shield fitted), so the lines are only
+ * driven while the ADS1298s are powered.
+ *
+ * @return 0 on success, negative on error
+ */
+int ads_spi_cs_release(void);
+
 #endif // ADS_SPI_HW_H

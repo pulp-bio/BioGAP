@@ -134,25 +134,9 @@ static void cb_ads_b_dr(const struct device *dev, struct gpio_callback *cb, uint
 int init_ads_spi_pins() {
 
 
-  // Initialize SPI CS pin for ADS A
-  if (!device_is_ready(gpio_dt_ads1298_a_cs.port)) {
-    LOG_ERR("ADS1298 power GPIO port not ready");
-    return -1;
-  }
-  if (gpio_pin_configure_dt(&gpio_dt_ads1298_a_cs, GPIO_OUTPUT_INACTIVE) < 0) {
-    LOG_ERR("ADS pwr GPIO init error");
-    return -1;
-  }
-
-  // Initialize SPI CS pin for ADS B
-  if (!device_is_ready(gpio_dt_ads1298_b_cs.port)) {
-    LOG_ERR("ADS1298 power GPIO port not ready");
-    return -1;
-  }
-  if (gpio_pin_configure_dt(&gpio_dt_ads1298_b_cs, GPIO_OUTPUT_INACTIVE) < 0) {
-    LOG_ERR("ADS pwr GPIO init error");
-    return -1;
-  }
+  // The chip selects are owned by the ADS power state (bsp/power/power.c):
+  // driven only while the ADS1298s are powered, released otherwise. See
+  // ads_spi_cs_attach() / ads_spi_cs_release().
 
   // Initialize SPI START pin for synchronized start of ADS A and B
   if (!device_is_ready(gpio_dt_ads1298_start_pin.port)) {
@@ -164,9 +148,29 @@ int init_ads_spi_pins() {
     return -1;
   }
 
-  // TODO: missing `return 0;` on the success path (undefined behavior for
-  // a non-void function) -- left as a known issue for a follow-up fix.
+  return 0;
 }
+
+static int ads_spi_cs_configure(gpio_flags_t flags) {
+  const struct gpio_dt_spec *cs[] = {&gpio_dt_ads1298_a_cs, &gpio_dt_ads1298_b_cs};
+
+  for (size_t i = 0; i < ARRAY_SIZE(cs); i++) {
+    if (!device_is_ready(cs[i]->port)) {
+      LOG_ERR("ADS1298 CS GPIO port not ready");
+      return -ENODEV;
+    }
+    int err = gpio_pin_configure_dt(cs[i], flags);
+    if (err < 0) {
+      LOG_ERR("ADS1298 CS %s pin %d configure error %d", cs[i]->port->name, cs[i]->pin, err);
+      return err;
+    }
+  }
+  return 0;
+}
+
+int ads_spi_cs_attach(void) { return ads_spi_cs_configure(GPIO_OUTPUT_INACTIVE); }
+
+int ads_spi_cs_release(void) { return ads_spi_cs_configure(GPIO_DISCONNECTED); }
 
 /*==============================================================================
  * Public Functions - Data Ready Signal
