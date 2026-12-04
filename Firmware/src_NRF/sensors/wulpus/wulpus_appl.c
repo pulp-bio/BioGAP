@@ -452,9 +452,9 @@ static void wulpus_forward_thread(void *a, void *b, void *c)
                 continue;
             }
 
-            /* Frames still queued or in flight at STOP, and the MSP430's
-             * handshake frames if no restart package followed the STOP (with one,
-             * the reader already drops them), are neither sent nor written. */
+            /* No session open: frames of a config package that completes
+             * without one (e.g. before START on the WiFi path) are neither sent
+             * nor written. Frames after STOP the reader already drops. */
             if (!wulpus_session_open) {
                 current_buffer = (current_buffer + 1) % WULPUS_MAX_FRAMES;
                 continue;
@@ -693,12 +693,13 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len)
     ring_gen++;
     data_gen = (m_tx_buf[0] == 250) ? ring_gen : 0;
 
-    /* HOST_DATA_RDY is edge-triggered and its edges are ignored while inactive.
-     * After a stop the MSP430 keeps it HIGH until the frame it raised it for is
-     * read, so no new edge comes and both sides would wait forever: that pending
-     * frame has to be read here. Sampled before the link goes up (a level seen
-     * later may be a fresh edge the ISR already handles) and not during a read
-     * still in flight from before the stop. */
+    /* HOST_DATA_RDY is edge-triggered and its edges are ignored while inactive,
+     * i.e. before the first package since boot (STOP keeps the link armed). An
+     * MSP430 that kept running through an nRF reset holds it HIGH until the
+     * frame it raised it for is read, so no new edge comes and both sides would
+     * wait forever: that pending frame has to be read here. Sampled before the
+     * link goes up (a level seen later may be a fresh edge the ISR already
+     * handles) and not during a read still in flight. */
     bool data_rdy_pending = !wulpus_active && !spi_frame_in_progress &&
                             gpio_pin_get_dt(&host_data_rdy) > 0;
 
@@ -727,15 +728,10 @@ void wulpus_stop(void)
     wulpus_session_open = false;
     msp_conf_received   = false;
 
-    /* The MSP430 leaves its acquisition loop only when a frame transfer
-     * brings it a restart byte, and while in that loop its timer switches
-     * the HV supply and the front end on every period. Dropping
-     * HOST_LINK_RDY here left it waiting for a frame read that never came,
-     * all of that powered (~28 mA idle), whenever the host's trailing
-     * restart package didn't arrive complete. So the link stays up and the
-     * next frame read carries the restart byte. As after a restart package,
-     * the frames read from now on are handshakes, not data, until the next
-     * config package. */
+    /* The MSP430 leaves its acquisition loop (HV supply and front end on)
+     * only on a frame transfer that carries a restart byte: keep the link up
+     * and send it one with the next frame, whether or not the host's own
+     * restart package arrives. Frames from here on are handshakes, not data. */
     m_tx_buf[0] = WULPUS_START_BYTE_RESTART;
     data_gen = 0;
 
@@ -744,8 +740,8 @@ void wulpus_stop(void)
 
 bool wulpus_is_streaming(void)
 {
-    /* The host session, not wulpus_active: the host's trailing restart
-     * package after STOP re-arms the MSP430 link (wulpus_active true) while
-     * no session is open, and SET_BOARD_CONFIG must not be refused then. */
+    /* The host session, not wulpus_active: the MSP430 link stays armed
+     * (wulpus_active true) after STOP while no session is open, and
+     * SET_BOARD_CONFIG must not be refused then. */
     return wulpus_session_open;
 }
