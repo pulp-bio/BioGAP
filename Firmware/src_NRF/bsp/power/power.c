@@ -20,11 +20,65 @@
 #include "bsp/pwr_bsp.h"
 #include "pwr/pwr_common.h"
 #include "max77654.h"
+#include "afe/ads_spi_hw.h"
 
 LOG_MODULE_REGISTER(power_bsp, LOG_LEVEL_INF);
 
 #define GPIO_NODE_ads1298_pwr DT_NODELABEL(gpio_ads1298_pwr)
 static const struct gpio_dt_spec gpio_p0_31_ads1298_pwr = GPIO_DT_SPEC_GET(GPIO_NODE_ads1298_pwr, gpios);
+
+/*
+ * Chip selects of devices that are off at idle. Every one of these lines costs
+ * about 1 mA while it is an output, whether driven high or low (PPK2, ExG
+ * shield, connected idle: 3.98 mA with the ADS and ESP32 chip selects driven,
+ * 0.72 mA with them released). Zephyr's leds-gpio driver configures every pin in the
+ * board's gpio-leds groups as an output at boot, these included, so they are
+ * released here and driven again only while their device is in use.
+ *
+ * The ESP32 and SD chip selects keep a weak internal pull at their inactive
+ * level instead of floating, so a shield that powers up later never sees a
+ * floating select. Measured, both shields fitted: same current as floating.
+ *
+ * Not released when they belong to a bus that is in use: with CONFIG_WI_FI
+ * (QSPI link to the ESP32), or when SPIM3 is enabled for the SD shield
+ * (SENSEI_SD_Shield), whose SCK and MISO are P0.14 and P0.16. SPIM3 needs its
+ * SCK configured as an output by pinctrl, so releasing it would break the SD
+ * card.
+ */
+#define RELEASE_ESP_SD_CS (!IS_ENABLED(CONFIG_WI_FI) && !DT_NODE_HAS_STATUS(DT_NODELABEL(spi3), okay))
+
+#if RELEASE_ESP_SD_CS
+struct idle_pin {
+    struct gpio_dt_spec spec;
+    gpio_flags_t flags;
+};
+static const struct idle_pin idle_released_pins[] = {
+#if DT_NODE_EXISTS(DT_NODELABEL(gpio_nrf_esp_cs))
+    {GPIO_DT_SPEC_GET(DT_NODELABEL(gpio_nrf_esp_cs), gpios),
+     GPIO_INPUT | GPIO_PULL_UP}, /* active low: pulled to inactive */
+#endif
+#if DT_NODE_EXISTS(DT_NODELABEL(gpio_nrf_sd_cs))
+    {GPIO_DT_SPEC_GET(DT_NODELABEL(gpio_nrf_sd_cs), gpios),
+     GPIO_INPUT | GPIO_PULL_DOWN}, /* active high in the board DTS: pulled to inactive */
+#endif
+};
+#endif
+
+static int power_release_idle_pins(void) {
+    int err = ads_spi_cs_release(); /* ADS1298 is off until power_exg_on() */
+
+#if RELEASE_ESP_SD_CS
+    /* Neither the ESP32 QSPI link nor the SD shield uses these pins in this image. */
+    for (size_t i = 0; i < ARRAY_SIZE(idle_released_pins); i++) {
+        const struct gpio_dt_spec *pin = &idle_released_pins[i].spec;
+        if (gpio_pin_configure_dt(pin, idle_released_pins[i].flags) < 0) {
+            LOG_ERR("Release of %s pin %d failed", pin->port->name, pin->pin);
+            err = -EIO;
+        }
+    }
+#endif
+    return err;
+}
 
 int power_init(void) {
     // Enable ADS1298 power GPIO
@@ -37,13 +91,20 @@ int power_init(void) {
         LOG_ERR("ADS pwr GPIO init error");
         return -1;
     }
-    
+
+    if (power_release_idle_pins() < 0) {
+        LOG_WRN("Some idle chip selects could not be released");
+    }
+
     LOG_INF("Power BSP initialized");
     return 0;
 }
 
 int power_ads_off(void) {
     struct max77654_conf *pmic_conf = &pmic_h.conf;
+
+    // Stop driving the chip selects before the ADS loses its supply
+    ads_spi_cs_release();
 
     // Disable ADS1298 power
     if (gpio_pin_set_dt(&gpio_p0_31_ads1298_pwr, 0) < 0) {
@@ -78,6 +139,11 @@ int power_ads_on_unipolar(void) {
         return -1;
     }
 
+    // Drive the chip selects (deasserted) now that DVDD is on
+    if (ads_spi_cs_attach() < 0) {
+        return -1;
+    }
+
     // Switch on VA1, set to 3.0V for unipolar configuration
     pmic_conf->ldo_conf[1].mode = MAX77654_LDO_MODE_LDO;
     pmic_conf->ldo_conf[1].active_discharge = false;
@@ -93,6 +159,11 @@ int power_ads_on_bipolar(void) {
     // Enable ADS1298 power
     if (gpio_pin_set_dt(&gpio_p0_31_ads1298_pwr, 1) < 0) {
         LOG_ERR("ADS1298 power GPIO set error");
+        return -1;
+    }
+
+    // Drive the chip selects (deasserted) now that DVDD is on
+    if (ads_spi_cs_attach() < 0) {
         return -1;
     }
 
