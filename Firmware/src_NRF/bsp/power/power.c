@@ -30,18 +30,28 @@ static const struct gpio_dt_spec gpio_p0_31_ads1298_pwr = GPIO_DT_SPEC_GET(GPIO_
 /*
  * Chip selects of devices that are off at idle. Every one of these lines costs
  * about 1 mA while it is an output, whether driven high or low (PPK2, ExG
- * shield, connected idle: 3.98 mA with the three lines below driven, 0.72 mA
- * with them released). Zephyr's leds-gpio driver configures every pin in the
+ * shield, connected idle: 3.98 mA with the ADS and ESP32 chip selects driven,
+ * 0.72 mA with them released). Zephyr's leds-gpio driver configures every pin in the
  * board's gpio-leds groups as an output at boot, these included, so they are
  * released here and driven again only while their device is in use.
+ *
+ * The ESP32 and SD chip selects keep a weak internal pull at their inactive
+ * level instead of floating, so a shield that powers up later never sees a
+ * floating select. Measured, both shields fitted: same current as floating.
  */
 #if !IS_ENABLED(CONFIG_WI_FI)
-static const struct gpio_dt_spec idle_released_pins[] = {
+struct idle_pin {
+    struct gpio_dt_spec spec;
+    gpio_flags_t flags;
+};
+static const struct idle_pin idle_released_pins[] = {
 #if DT_NODE_EXISTS(DT_NODELABEL(gpio_nrf_esp_cs))
-    GPIO_DT_SPEC_GET(DT_NODELABEL(gpio_nrf_esp_cs), gpios),
+    {GPIO_DT_SPEC_GET(DT_NODELABEL(gpio_nrf_esp_cs), gpios),
+     GPIO_INPUT | GPIO_PULL_UP}, /* active low: pulled to inactive */
 #endif
 #if DT_NODE_EXISTS(DT_NODELABEL(gpio_nrf_sd_cs))
-    GPIO_DT_SPEC_GET(DT_NODELABEL(gpio_nrf_sd_cs), gpios),
+    {GPIO_DT_SPEC_GET(DT_NODELABEL(gpio_nrf_sd_cs), gpios),
+     GPIO_INPUT | GPIO_PULL_DOWN}, /* active high in the board DTS: pulled to inactive */
 #endif
 };
 #endif
@@ -52,8 +62,9 @@ static int power_release_idle_pins(void) {
 #if !IS_ENABLED(CONFIG_WI_FI)
     /* No Wi-Fi/SD shield support in this image: its chip selects stay released. */
     for (size_t i = 0; i < ARRAY_SIZE(idle_released_pins); i++) {
-        if (gpio_pin_configure_dt(&idle_released_pins[i], GPIO_DISCONNECTED) < 0) {
-            LOG_ERR("Release of %s pin %d failed", idle_released_pins[i].port->name, idle_released_pins[i].pin);
+        const struct gpio_dt_spec *pin = &idle_released_pins[i].spec;
+        if (gpio_pin_configure_dt(pin, idle_released_pins[i].flags) < 0) {
+            LOG_ERR("Release of %s pin %d failed", pin->port->name, pin->pin);
             err = -EIO;
         }
     }
