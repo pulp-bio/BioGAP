@@ -38,8 +38,16 @@ static const struct gpio_dt_spec gpio_p0_31_ads1298_pwr = GPIO_DT_SPEC_GET(GPIO_
  * The ESP32 and SD chip selects keep a weak internal pull at their inactive
  * level instead of floating, so a shield that powers up later never sees a
  * floating select. Measured, both shields fitted: same current as floating.
+ *
+ * Not released when they belong to a bus that is in use: with CONFIG_WI_FI
+ * (QSPI link to the ESP32), or when SPIM3 is enabled for the SD shield
+ * (SENSEI_SD_Shield), whose SCK and MISO are P0.14 and P0.16. SPIM3 needs its
+ * SCK configured as an output by pinctrl, so releasing it would break the SD
+ * card.
  */
-#if !IS_ENABLED(CONFIG_WI_FI)
+#define RELEASE_ESP_SD_CS (!IS_ENABLED(CONFIG_WI_FI) && !DT_NODE_HAS_STATUS(DT_NODELABEL(spi3), okay))
+
+#if RELEASE_ESP_SD_CS
 struct idle_pin {
     struct gpio_dt_spec spec;
     gpio_flags_t flags;
@@ -59,8 +67,8 @@ static const struct idle_pin idle_released_pins[] = {
 static int power_release_idle_pins(void) {
     int err = ads_spi_cs_release(); /* ADS1298 is off until power_exg_on() */
 
-#if !IS_ENABLED(CONFIG_WI_FI)
-    /* No Wi-Fi/SD shield support in this image: its chip selects stay released. */
+#if RELEASE_ESP_SD_CS
+    /* Neither the ESP32 QSPI link nor the SD shield uses these pins in this image. */
     for (size_t i = 0; i < ARRAY_SIZE(idle_released_pins); i++) {
         const struct gpio_dt_spec *pin = &idle_released_pins[i].spec;
         if (gpio_pin_configure_dt(pin, idle_released_pins[i].flags) < 0) {
