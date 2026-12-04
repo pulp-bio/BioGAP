@@ -74,6 +74,12 @@ void wulpus_init(void);
 void wulpus_set_msp_config(const uint8_t *config, uint16_t len);
 
 /**
+ * @brief Open a host streaming session: frames are sent over BLE until
+ *        wulpus_stop(). Called on START_WULPUS_STREAMING.
+ */
+void wulpus_start(void);
+
+/**
  * @brief Stop WULPUS streaming and de-assert HOST_LINK_RDY.
  *
  * Clears the active flag so incoming HOST_DATA_RDY edges are ignored,
@@ -82,21 +88,9 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len);
 void wulpus_stop(void);
 
 /**
- * @brief Return true while WULPUS is actively streaming.
+ * @brief Return true while a host streaming session is open (START .. STOP).
  */
 bool wulpus_is_streaming(void);
-
-/**
- * @brief Clear the post-stop "absorb one package without restarting" latch.
- *
- * wulpus_stop() sets this latch so the host's trailing post-stop restart
- * package (forwarded to wulpus_set_msp_config() via command_dispatcher.c's
- * default: case) updates the MSP430 TX buffer without silently resuming
- * streaming. Call this from START_WULPUS_STREAMING before a genuine new
- * session's config arrives, in case that trailing package was ever lost
- * (e.g. dropped on the BLE link) and never cleared the latch itself.
- */
-void wulpus_reset_stop_flag(void);
 
 extern bool wulpus_cfg_sent; 
 #endif /* WULPUS_APPL_H */

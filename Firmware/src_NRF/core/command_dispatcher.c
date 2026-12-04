@@ -511,13 +511,6 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     #if defined(CONFIG_SENSOR_WULPUS)
       LOG_INF("Ping START_WULPUS_STREAMING");
 
-      /* Clear the post-stop "absorb one package, don't restart" latch (see
-       * wulpus_stop()/wulpus_set_msp_config()) before a genuine new config
-       * arrives -- normally already cleared by the previous stop's trailing
-       * restart package, but if that was ever lost this would otherwise
-       * silently swallow this real start too. */
-      wulpus_reset_stop_flag();
-
       #if defined(CONFIG_WI_FI)
       if (communication_medium == WIFI) {
         // ESP relay accumulates the whole config+start sequence and sends it
@@ -548,7 +541,8 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
       }
 
       wulpus_restart_rcv = true; // Set the flag to indicate that a restart command has been received
-      sd_card_stream_started();
+      sd_card_stream_started();  /* SD session file open before frames are forwarded */
+      wulpus_start();
     #endif
     break;
 

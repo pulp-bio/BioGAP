@@ -80,6 +80,8 @@ if(MMWAVE_FROM_PRJ_CONF OR MMWAVE_SHIELD OR MMWAVE_ONLY)
     # disable ExG. Kconfig is what turns ExG off.
     if(MMWAVE_ONLY)
         list(APPEND EXTRA_CONF_FILE "${CMAKE_CURRENT_SOURCE_DIR}/overlays/mmwave_only.conf")
+        # Hand SPI_A back to Zephyr: the board DTS marks it "reserved" for raw nrfx.
+        list(APPEND EXTRA_DTC_OVERLAY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/overlays/mmwave_only.overlay")
         message(STATUS "mmWave radar-only image (Zephyr SPI; ExG disabled)")
     else()
         list(APPEND EXTRA_CONF_FILE "${CMAKE_CURRENT_SOURCE_DIR}/overlays/mmwave.conf")
