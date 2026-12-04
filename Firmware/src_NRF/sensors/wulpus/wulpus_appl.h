@@ -80,10 +80,11 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len);
 void wulpus_start(void);
 
 /**
- * @brief Stop WULPUS streaming and de-assert HOST_LINK_RDY.
+ * @brief Stop WULPUS streaming.
  *
- * Clears the active flag so incoming HOST_DATA_RDY edges are ignored,
- * then drives HOST_LINK_RDY LOW to inform the MSP430.
+ * Closes the host session (frames are no longer forwarded) and puts a
+ * restart byte into the SPI TX buffer, so the MSP430 leaves its
+ * acquisition loop at its next frame. HOST_LINK_RDY stays as it is.
  */
 void wulpus_stop(void);
 

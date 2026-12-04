@@ -80,6 +80,9 @@ LOG_MODULE_REGISTER(wulpus, LOG_LEVEL_INF);
 #define WULPUS_BLE_HDR_XFER_2   0x12
 #define WULPUS_BLE_HDR_XFER_3   0x13
 
+/** @brief First byte of a restart package: ends the MSP430's acquisition loop */
+#define WULPUS_START_BYTE_RESTART 251
+
 /** @brief SPI transfers per US frame */
 #define WULPUS_NUMBER_OF_XFERS  4
 
@@ -722,12 +725,21 @@ void wulpus_start(void)
 void wulpus_stop(void)
 {
     wulpus_session_open = false;
-    wulpus_active       = false;
     msp_conf_received   = false;
 
-    gpio_pin_set_dt(&host_link_rdy, 0);
+    /* The MSP430 leaves its acquisition loop only when a frame transfer
+     * brings it a restart byte, and while in that loop its timer switches
+     * the HV supply and the front end on every period. Dropping
+     * HOST_LINK_RDY here left it waiting for a frame read that never came,
+     * all of that powered (~28 mA idle), whenever the host's trailing
+     * restart package didn't arrive complete. So the link stays up and the
+     * next frame read carries the restart byte. As after a restart package,
+     * the frames read from now on are handshakes, not data, until the next
+     * config package. */
+    m_tx_buf[0] = WULPUS_START_BYTE_RESTART;
+    data_gen = 0;
 
-    LOG_INF("WULPUS stopped – HOST_LINK_RDY LOW");
+    LOG_INF("WULPUS stopped – restart byte armed for the MSP430");
 }
 
 bool wulpus_is_streaming(void)
