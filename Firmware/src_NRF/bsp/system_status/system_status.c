@@ -13,6 +13,7 @@
 
 #include "bsp/system_status/system_status.h"
 #include "sensors/imu/imu_appl.h"
+#include "core/command_dispatcher.h"
 #include "core/connectivity_commands.h"
 #include "ble/bluetooth.h"
 #include "core/common.h"
@@ -138,11 +139,7 @@ void system_status_send_hardware_version(void) {
     data[1] = HARDWARE_VERSION;
     data[2] = HARDWARE_REVISION;
     data[3] = BLE_PCK_TAILER;
-#if defined(CONFIG_WI_FI)
-    add_data_to_esp_send_buffer(data, sizeof(data));
-#else
-    send_data_ble(data, sizeof(data));
-#endif
+    dispatch_data(data, sizeof(data));
 }
 
 void system_status_send_firmware_version(void) {
@@ -151,11 +148,7 @@ void system_status_send_firmware_version(void) {
     data[1] = FIRMWARE_VERSION;
     data[2] = FIRMWARE_REVISION;
     data[3] = BLE_PCK_TAILER;
-#if defined(CONFIG_WI_FI)
-    add_data_to_esp_send_buffer(data, sizeof(data));
-#else
-    send_data_ble(data, sizeof(data));
-#endif
+    dispatch_data(data, sizeof(data));
 }
 
 void system_status_send_available_sensors(void) {
@@ -164,11 +157,7 @@ void system_status_send_available_sensors(void) {
     data[1] = true;
     data[2] = 0;
     data[3] = BLE_PCK_TAILER;
-#if defined(CONFIG_WI_FI)
-    add_data_to_esp_send_buffer(data, sizeof(data));
-#else
-    send_data_ble(data, sizeof(data));
-#endif
+    dispatch_data(data, sizeof(data));
 }
 
 void system_status_send_device_settings(void) {
@@ -177,11 +166,7 @@ void system_status_send_device_settings(void) {
 
 void system_status_send_ready(void) {
     uint8_t ready[5] = {'B', 'W', 'F', '1', '6'};
-#if defined(CONFIG_WI_FI)
-    add_data_to_esp_send_buffer(ready, sizeof(ready));
-#else
-    send_data_ble(ready, sizeof(ready));
-#endif
+    dispatch_data(ready, sizeof(ready));
 }
 
 /*==============================================================================

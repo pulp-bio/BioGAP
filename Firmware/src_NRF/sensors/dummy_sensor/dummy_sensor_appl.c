@@ -37,6 +37,7 @@
 
 #include "dummy_sensor_appl.h"
 #include "ble/ble_appl.h"
+#include "core/command_dispatcher.h"
 #include "wifi_sd_shield/wifi_sd_shield_appl.h"
 #include <stdbool.h>
 #include <zephyr/kernel.h>
@@ -225,12 +226,8 @@ static void dummy_sensor_streaming_thread(void *arg1, void *arg2, void *arg3) {
       if(dummy_sensor_buf_idx >= (DUMMY_SAMPLE_HEADER_SIZE + DUMMY_BYTES_PER_SAMPLE * DUMMY_SAMPLES_PER_PACKET)){
         build_full_dummy_packet(&dummy_sensor_buf);
 
-        #if defined(CONFIG_WI_FI)
-          add_data_to_esp_send_buffer(dummy_sensor_buf, DUMMY_SENSOR_PCKT_SIZE);
-        #else
-        /* Send via BLE queue */
-          add_data_to_send_buffer(dummy_sensor_buf, DUMMY_SENSOR_PCKT_SIZE);
-        #endif
+        /* Send via whichever transport(s) the GUI selected */
+        dispatch_stream_data(dummy_sensor_buf, DUMMY_SENSOR_PCKT_SIZE);
         /* Prepare for next packet*/
         dummy_sensor_buf_idx = DUMMY_SAMPLE_HEADER_SIZE; /* Start after header space */
         dummy_sensor_pkt_counter++;
@@ -255,3 +252,5 @@ static void dummy_sensor_streaming_thread(void *arg1, void *arg2, void *arg3) {
   K_THREAD_DEFINE(dummy_sensor_thread_id, DUMMY_SENSOR_THREAD_STACK_SIZE, dummy_sensor_streaming_thread,
   NULL, NULL, NULL, DUMMY_SENSOR_THREAD_PRIORITY, 0, 0);
 #endif
+
+bool dummy_sensor_is_streaming(void) { return dummy_sensor_state != DUMMY_SENSOR_STATE_IDLE; }

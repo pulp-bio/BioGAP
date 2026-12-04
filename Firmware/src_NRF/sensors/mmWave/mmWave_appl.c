@@ -1304,3 +1304,5 @@ int mmWave_stop_streaming(void) {
 
   return 0;
 }
+
+bool mmWave_is_streaming(void) { return mmWave_state == mmWave_STATE_STREAMING; }

@@ -117,4 +117,7 @@ int dummy_sensor_start_streaming(void);
 /** @brief Stop the dummy sensor's streaming and wait for the thread to go idle */
 int dummy_sensor_stop_streaming(void);
 
+/** @brief True while the dummy sensor streams (idle check, core/medium.c) */
+bool dummy_sensor_is_streaming(void);
+
 #endif // DUMMY_SENSOR_APPL_H

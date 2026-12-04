@@ -130,6 +130,23 @@ Offset  Size   Field                   Description
 
 Note that `power_mw` and `voltage_mv` are truncated to uint8, so values above 255 are clipped. For full-precision readings, the raw PMIC registers must be queried directly.
 
+## Sense-Trigger Packet
+
+Event stream (not fixed-rate samples): timestamps of edges on the external
+SENSE input, e.g. the sync output of an OptiTrack eSync2.
+
+| Offset | Size | Field |
+|--------|------|-------|
+| 0 | 1 | Header (`0x58`) |
+| 1 | 2 | Packet counter (uint16 LE) |
+| 3 | 1 | Number of valid events N (0-40) |
+| 4 | 200 | 40 event slots × 5 bytes, first N valid: timestamp µs (uint32 LE) + pin level after the edge (uint8) |
+| 204 | 1 | Trailer (`0x59`) |
+
+- Sent when 40 events are pending, after 100 ms with at least one pending event, and on stop
+- Timestamp taken in the GPIO ISR with the same clock as the EXG/WULPUS/IMU packet timestamps: events align directly with those streams
+- Full description: [`BLE_PACKET_STRUCTURE.md` §3.7](../../Firmware/docs/BLE_PACKET_STRUCTURE.md#37-sense-trigger-external-sync-events)
+
 ---
 
 ## Packet Identification Summary
@@ -139,6 +156,7 @@ Note that `power_mw` and `voltage_mv` are truncated to uint8, so values above 25
 | `0x55` | `0xAA` | EXG | 211 bytes | EEG/EMG (ADS1298) | 62.5 Hz |
 | `0x56` | `0x57` | IMU | 127 bytes | LIS2DUXS12 | 20 Hz |
 | `0xAA` | `0x55` | MIC | 136 bytes | PDM Microphone | 250 Hz |
+| `0x58` | `0x59` | SENSE | 211 bytes | Sense-Trigger external sync events | event-driven |
 
 ## Timestamp
 

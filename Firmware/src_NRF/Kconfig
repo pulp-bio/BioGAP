@@ -321,6 +321,81 @@ config DUMMY_SENSOR
 	  shield when CONFIG_WI_FI is also enabled). Useful for exercising the
 	  streaming pipeline without an ADS1298/ExG shield attached.
 
+config NRF_SD
+	bool "SD card shield directly controlled by the nRF"
+	default n
+	# Pulled in via select rather than relying solely on
+	# SENSEI_SD_Shield.defconfig: that shield defconfig's pre-existing
+	# lines (CONFIG_GPIO_PCA64XXA, CONFIG_BME680, CONFIG_TFM_SECURE_UART, ...)
+	# turned out to reference Kconfig symbols that don't exist at all for
+	# this board -- they're silently dropped rather than erroring, which
+	# is exactly why the *new* SD-specific lines added there
+	# (CONFIG_DISK_ACCESS etc.) went unnoticed when they also failed to
+	# take effect. select is a mechanism actually verified to work here.
+	select DISK_ACCESS
+	select DISK_DRIVER_SDMMC
+	select FILE_SYSTEM
+	select FAT_FILESYSTEM_ELM
+	select FS_FATFS_LFN
+	# exFAT: Windows only offers exFAT/NTFS for SDXC cards (> 32 GB), so
+	# cards formatted with the stock Windows dialog must mount too.
+	# FAT32 (and FAT12/16) remain supported.
+	select FS_FATFS_EXFAT
+	help
+	  Enables the SD card shield (SENSEI_SD_Shield): the nRF writes
+	  directly to the microSD card over its own SPI instance, with no
+	  ESP32 relay in the loop. Not mutually exclusive with CONFIG_WI_FI at
+	  build time -- both shields' code and devicetree nodes can compile
+	  into the same image, since which shield is actually driven is a
+	  GUI-controlled runtime choice (see sd_card/sd_card_appl.h's
+	  sd_shield_active), not a build-time one. Only one shield is ever
+	  physically present at a time; firmware must never drive both
+	  shields' pin roles (P0.13-P0.16 overlap) at once.
+
+config SD_SESSION_VERIFY
+	bool "Debug: read back and verify each closed SD session file"
+	depends on NRF_SD
+	default n
+	help
+	  Debug builds only. After every session close, the SD write thread
+	  reads the file back and logs, per packet type (EXG/dummy, WULPUS,
+	  IMU, SENSE): packet count, counter gaps, timestamp dt min/avg/max,
+	  WULPUS tx_rx_id mask, unparsed bytes, then PASS/FAIL. Lets the card
+	  content be checked without removing it. Read-back takes roughly
+	  1 s per 400 KB; aborted if a new session opens meanwhile, so wait
+	  for the PASS/FAIL line before restarting. See
+	  sd_card/sd_session_verify.h.
+
+config BLE_PREVIEW_EXG_HZ
+	int "BLE preview rate for EXG (samples/s)"
+	range 1 4000
+	default 500
+	help
+	  communication_medium == SD_AND_BLE_PREVIEW only: EXG packets are
+	  sent over BLE at this effective sample rate (SD gets every packet).
+	  Independent of the ADS rate set by the GUI; at or below this rate
+	  every packet is sent. See core/ble_preview.h.
+
+config BLE_PREVIEW_US_FPS
+	int "BLE preview rate for WULPUS (frames/s)"
+	range 1 1000
+	default 10
+	help
+	  communication_medium == SD_AND_BLE_PREVIEW only: WULPUS frames are
+	  sent over BLE at this rate, round-robin over the TX/RX
+	  configurations (each config refreshed at FPS / n_configs). SD gets
+	  every frame. See core/ble_preview.h.
+
+config SENSOR_SENSE_TRIGGER
+	bool "Sense-Trigger: external sync I/O (e.g. OptiTrack eSync2)"
+	default n
+	help
+	  Enables the Sense-Trigger "sensor" (SENSEI_Sense_Trigger shield,
+	  sensors/sense_trigger/): a TRIGGER output (P0.18) that can start/stop
+	  an external recording system, and a SENSE input (P0.17) whose edges
+	  are timestamped in the GPIO ISR with the same microsecond clock as the
+	  ExG/WULPUS/IMU packets, then streamed as their own packet type
+	  (header 0x58) for offline alignment with the external recording.
 
 config GAP9
 	bool "GAP9 coprocessor on board"

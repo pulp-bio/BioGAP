@@ -81,6 +81,9 @@ typedef struct {
 
 extern ble_nus_data_t ble_data_available;
 extern struct k_msgq nus_rx_msgq;
+/* BLE receive thread: command replies from it go back over BLE (dispatch_data()) */
+#include <zephyr/kernel.h>
+extern const k_tid_t ble_receive_tid;
 
 // Function prototypes
 void init_ble_comm(void);

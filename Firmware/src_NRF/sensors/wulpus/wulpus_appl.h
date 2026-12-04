@@ -88,7 +88,7 @@ void wulpus_start(void);
 void wulpus_stop(void);
 
 /**
- * @brief Return true while WULPUS is actively streaming.
+ * @brief Return true while a host streaming session is open (START .. STOP).
  */
 bool wulpus_is_streaming(void);
 

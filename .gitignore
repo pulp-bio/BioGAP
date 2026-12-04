@@ -65,3 +65,5 @@ thumbnail
 
 # Mac OS X
 .DS_Store
+
+build_flash.txt

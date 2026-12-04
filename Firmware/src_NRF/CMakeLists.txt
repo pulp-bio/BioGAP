@@ -38,7 +38,37 @@ option(MMWAVE_SHIELD "Force the SENSEI mmWave radar shield on" OFF)
 option(MMWAVE_ONLY "Build a radar-only image (Zephyr SPI, no working ExG)" OFF)
 
 # Enable shields
+#
+# SENSEI_SD_Shield (nRF writes directly to the microSD card) and
+# SENSEI_WiFi_SD_Shield_V1 (ESP32-C6 relay) both compile in together,
+# unconditionally -- which shield is actually driven is a GUI-controlled
+# runtime choice (sd_card/sd_card_appl.h's sd_shield_active), not a build-time
+# one, so both shields' code and devicetree nodes need to exist in every
+# image. NOTE: the two shields' overlays claim overlapping physical pins
+# (P0.14/15/16, the nRF's QSPI-capable pins repurposed as plain SPI for the
+# SD shield) -- this has not yet been verified to devicetree-compile cleanly
+# with both present; test-build this combination before relying on it, and
+# before building out the deferred-init boot sequence this runtime choice
+# requires (shield-specific GPIO/peripheral init can no longer happen
+# unconditionally at boot -- it has to wait for the GUI's post-connection
+# shield-selection command).
+#
+# SENSEI_Sense_Trigger (P0.17 in / P0.18 out / P0.19 mux select): its nodes
+# are only driven when CONFIG_SENSOR_SENSE_TRIGGER=y.
+# P0.18/P0.19 are shared with SENSEI_WiFi_SD_Shield_V1's gpio_nrf_qspi_cs(_sel).
+#
+# SENSEI_SD_Shield / SENSEI_Sense_Trigger are only added when enabled in
+# prj.conf (same scan as CONFIG_SENSOR_MMWAVE above):
+# - SD shield overlay sets &spi3 status="okay" -> the SPIM3 driver claims
+#   P0.13-P0.16 at boot even with CONFIG_NRF_SD=n
+# - both off -> SHIELD list identical to main (A/B comparison builds)
 set(SHIELD "SENSEI_ExGShield SENSEI_PPGShield SENSEI_WiFi_SD_Shield_V1")
+if(MMWAVE_PRJ_CONF_TEXT MATCHES "\n[ \t]*CONFIG_NRF_SD[ \t]*=[ \t]*y")
+    string(APPEND SHIELD " SENSEI_SD_Shield")
+endif()
+if(MMWAVE_PRJ_CONF_TEXT MATCHES "\n[ \t]*CONFIG_SENSOR_SENSE_TRIGGER[ \t]*=[ \t]*y")
+    string(APPEND SHIELD " SENSEI_Sense_Trigger")
+endif()
 
 if(MMWAVE_FROM_PRJ_CONF OR MMWAVE_SHIELD OR MMWAVE_ONLY)
     string(APPEND SHIELD " SENSEI_mmWaveShield")
@@ -91,6 +121,10 @@ target_sources(app PRIVATE
     core/i2c_helpers.c
     core/board_sync.c
     core/command_dispatcher.c
+    core/ble_preview.c
+    core/board_init.c
+    core/sensors_init.c
+    core/medium.c
 
     # BSP
     bsp/pwr_bsp.c
@@ -190,6 +224,29 @@ if(CONFIG_WI_FI)
         wifi_sd_shield/wifi_sd_shield_appl.c
         wifi_sd_shield/wifi_sd_shield_inits.c
         wifi_sd_shield/wifi_sd_spi_functions.c
+    )
+endif()
+
+# SD card shield (ESP32-C6 relay-free): nRF writes directly to the microSD
+# card via Zephyr's disk/fs subsystem (zephyr,sdhc-spi-slot + zephyr,sdmmc-disk
+# in SENSEI_SD_Shield.overlay) -- no raw SPI/nrfx code in this module at all.
+if(CONFIG_NRF_SD)
+    target_sources(app PRIVATE
+        sd_card/sd_card_init.c
+        sd_card/sd_card_functions.c
+        sd_card/sd_card_appl.c
+    )
+    # Debug: read-back check of each closed session (default off)
+    if(CONFIG_SD_SESSION_VERIFY)
+        target_sources(app PRIVATE sd_card/sd_session_verify.c)
+    endif()
+endif()
+
+# Sense-Trigger (external sync I/O, e.g. OptiTrack eSync2): TRIGGER output +
+# timestamped SENSE input, pins from the SENSEI_Sense_Trigger shield.
+if(CONFIG_SENSOR_SENSE_TRIGGER)
+    target_sources(app PRIVATE
+        sensors/sense_trigger/sense_trigger_appl.c
     )
 endif()
 

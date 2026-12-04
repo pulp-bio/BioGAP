@@ -37,6 +37,10 @@
 #include "sensors/imu/imu_appl.h"
 #include "sensors/mic/mic_appl.h"
 #include "sensors/dummy_sensor/dummy_sensor_appl.h"
+#include "sd_card/sd_card_appl.h"
+#include "core/ble_preview.h"
+#include "core/medium.h"
+
 #if defined(CONFIG_WI_FI)
 #include "wifi_sd_shield/wifi_sd_shield_appl.h"
 #include "wifi_sd_shield/wifi_sd_shield_defs.h"
@@ -52,11 +56,80 @@ uint16_t esp_spi_packet_size = 0; // Global variable to hold the size of the cur
 #if defined(CONFIG_SENSOR_MMWAVE)
 #include "sensors/mmWave/mmWave_appl.h"
 #endif
+#if defined(CONFIG_SENSOR_SENSE_TRIGGER)
+#include <errno.h>
+#include "sensors/sense_trigger/sense_trigger_appl.h"
+#endif
 
 uint8_t ads_config[5] = {6, 5, 2, 4, 0x10};      // For Exg Data. Hard-coded config with square wave
 bool wulpus_restart_rcv = false;
 
 LOG_MODULE_REGISTER(command_dispatcher, LOG_LEVEL_DBG);
+
+/* SD leg of the SD* media. Without CONFIG_NRF_SD the SD leg is a no-op, so
+ * SD_AND_BLE / SD_AND_BLE_PREVIEW still deliver their BLE leg (e.g. A/B
+ * builds with the SD shield compiled out) instead of falling to default:
+ * and dropping the packet entirely. */
+static inline void dispatch_to_sd(uint8_t *data, uint16_t size) {
+#if defined(CONFIG_NRF_SD)
+  sd_card_queue_data(data, size);
+#else
+  ARG_UNUSED(data);
+  ARG_UNUSED(size);
+#endif
+}
+
+/* Command replies go back on the channel the command came from, never to SD:
+ * - BLE receive thread -> BLE (every medium, incl. WIFI: e.g. SET_BOARD_CONFIG)
+ * - else: ESP relay in WIFI mode, BLE otherwise
+ * Only stream data follows the medium (dispatch_stream_data()). */
+void dispatch_data(uint8_t *data, uint16_t size) {
+#if defined(CONFIG_WI_FI)
+  if (communication_medium == WIFI && k_current_get() != ble_receive_tid) {
+    add_data_to_esp_send_buffer(data, size);
+    return;
+  }
+#endif
+  send_data_ble((char *)data, (int16_t)size);
+}
+
+/* BLE leg of the SD+BLE media: skipped while disconnected, so a BLE drop
+ * costs nothing on the SD path (no per-packet send failures/log flood);
+ * the SD recording continues, STOP arrives after reconnecting. */
+static inline bool sd_medium_ble_leg_up(void) {
+  return ble_is_connected();
+}
+
+void dispatch_stream_data(uint8_t *data, uint16_t size) {
+  switch (communication_medium) {
+  case BLE:
+    add_data_to_send_buffer(data, size);
+    break;
+#if defined(CONFIG_WI_FI)
+  case WIFI:
+    add_data_to_esp_send_buffer(data, size);
+    break;
+#endif
+  case SD:
+    dispatch_to_sd(data, size);
+    break;
+  case SD_AND_BLE:
+    dispatch_to_sd(data, size);
+    if (sd_medium_ble_leg_up()) {
+      add_data_to_send_buffer(data, size);
+    }
+    break;
+  case SD_AND_BLE_PREVIEW:
+    dispatch_to_sd(data, size);
+    if (sd_medium_ble_leg_up() && ble_preview_pass_stream(data, size)) {
+      add_data_to_send_buffer(data, size);
+    }
+    break;
+  default:
+    LOG_ERR("dispatch_stream_data(): invalid or unsupported communication_medium %d", communication_medium);
+    break;
+  }
+}
 
 /**
  * @brief Process Connectivity Command
@@ -74,18 +147,30 @@ LOG_MODULE_REGISTER(command_dispatcher, LOG_LEVEL_DBG);
 void handle_connectivity_command(const uint8_t *data, uint16_t size) {
   uint8_t cmd = data[0];
   switch (cmd) {
+  
 
+  /* [52, medium, exg] -> [0x34, result, active_medium], see core/medium.h.
+   * Exact length only: other lengths starting with 52 may be raw MSP430
+   * config fragments -> WULPUS (default:). */
+  case SET_BOARD_CONFIG: {
+    if (size != 3) {
+      goto not_a_command;
+    }
+    LOG_INF("Ping SET_BOARD_CONFIG: medium %u, exg %u", data[1], data[2]);
+    uint8_t reply[3];
+    reply[1] = medium_set(data[1], data[2]);
+    reply[0] = SET_BOARD_CONFIG_REPLY;
+    reply[2] = (uint8_t)communication_medium;
+    LOG_INF("SET_BOARD_CONFIG result %u, active medium %u", reply[1], reply[2]);
+    dispatch_data(reply, sizeof(reply));
+    break;
+  }
   case REQUEST_BATTERY_STATE:
     LOG_DBG("Ping REQUEST_BATTERY_STATE");
     size_t out_len = 0;
     uint8_t bat_data[7];
     if (system_status_build_packet(bat_data, sizeof(bat_data), &out_len) == 0) {
-
-  #ifndef CONFIG_WI_FI
-      send_data_ble(bat_data, (uint16_t)out_len);
-  #else
-      add_data_to_esp_send_buffer(bat_data, (uint16_t)out_len);
-  #endif
+      dispatch_data(bat_data, (uint16_t)out_len);
     } else {
       LOG_ERR("Failed to build battery status packet");
     }
@@ -96,11 +181,7 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     size_t status_len = 0;
     uint8_t status_data[SYSTEM_STATUS_PACKET_LEN];
     if (system_status_build_system_status_packet(status_data, sizeof(status_data), &status_len) == 0) {
-  #ifndef CONFIG_WI_FI
-      send_data_ble(status_data, (uint16_t)status_len);
-  #else
-      add_data_to_esp_send_buffer(status_data, (uint16_t)status_len);
-  #endif
+      dispatch_data(status_data, (uint16_t)status_len);
     } else {
       LOG_ERR("Failed to build system status packet");
     }
@@ -141,28 +222,28 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     int8_t current_state = system_status_get_board_state();
     LOG_DBG("Sending current state: %d", current_state);
 
-    #ifndef CONFIG_WI_FI
-    send_data_ble(&current_state, 1);
-  #else
-    add_data_to_esp_send_buffer((uint8_t *)&current_state, 1);
-  #endif
+    dispatch_data((uint8_t *)&current_state, 1);
     break;
   }
 
   case SET_BOARD_STATE:
     LOG_DBG("Ping SET_BOARD_STATE");
-#ifndef CONFIG_WI_FI
-    LOG_DBG(".data[1], %d", ble_data_available.data[1]);
-    LOG_DBG(".data[2], %d", ble_data_available.data[2]);
+    /* ble_data_available is only meaningfully populated when this command
+     * physically arrived over BLE -- true in every mode except WIFI, since
+     * the ESP relay is the only non-BLE command channel and it only exists
+     * when communication_medium == WIFI. */
+    if (communication_medium != WIFI) {
+      LOG_DBG(".data[1], %d", ble_data_available.data[1]);
+      LOG_DBG(".data[2], %d", ble_data_available.data[2]);
 
-    if (ble_data_available.data[1] == 1) {
-      system_status_set_board_state(STATE_STREAMING_NORDIC);
+      if (ble_data_available.data[1] == 1) {
+        system_status_set_board_state(STATE_STREAMING_NORDIC);
+      } else {
+        system_status_set_board_state(STATE_GAP9_MASTER);
+      }
     } else {
-      system_status_set_board_state(STATE_GAP9_MASTER);
+      /* TODO: Handle SET_BOARD_STATE from WiFi transport */
     }
-#else
-    /* TODO: Handle SET_BOARD_STATE from WiFi transport */
-#endif
 
     if (system_status_get_board_state() == STATE_STREAMING_NORDIC) {
       ads_set_function(ADS_STILL);
@@ -194,22 +275,24 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
 
   case START_DUMMY_STREAMING:
     LOG_INF("Ping START_DUMMY_STREAMING");
-  #if defined CONFIG_WI_FI
-    /* TODO: reset WiFi transport packet counters */
-  #else
-    /* Reset packet counters for new session */
-    ble_reset_packet_counters();
-  #endif
+    if (medium_has_ble(communication_medium)) {
+      /* Reset packet counters for new session */
+      ble_reset_packet_counters();
+    }
     LOG_INF("Starting DUMMY streaming");
   #if defined(CONFIG_WI_FI)
-    // check the status of Wi-Fi state machine
-    if(nrf_esp_comm_state != NRF_ESP_IDLE){
-        LOG_INF("NRF-ESP communication state is not idle (current state: %d) - new streaming session may be delayed until current communication is complete.", nrf_esp_comm_state);
+    if (communication_medium == WIFI) {
+      /* TODO: reset WiFi transport packet counters */
+      // check the status of Wi-Fi state machine
+      if(nrf_esp_comm_state != NRF_ESP_IDLE){
+          LOG_INF("NRF-ESP communication state is not idle (current state: %d) - new streaming session may be delayed until current communication is complete.", nrf_esp_comm_state);
+      }
+      nrf_esp_comm_state = SEND_TO_ESP; // Set state to allow sending data to ESP
     }
-    nrf_esp_comm_state = SEND_TO_ESP; // Set state to allow sending data to ESP
   #endif
   #if defined(CONFIG_DUMMY_SENSOR)
     //esp_spi_packet_size = DUMMY_SENSOR_PCKT_SIZE; // Set the expected SPI packet size for dummy sensor
+    sd_card_stream_started();
     dummy_sensor_start_streaming();
   #else
     LOG_WRN("Dummy sensor not built (CONFIG_DUMMY_SENSOR=n) - ignoring START_DUMMY_STREAMING");
@@ -220,20 +303,54 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
   case STOP_DUMMY_STREAMING:
     LOG_INF("Ping STOP_DUMMY_STREAMING");
   #if defined(CONFIG_WI_FI)
-    nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+    if (communication_medium == WIFI) {
+      nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+    }
   #endif
   #if defined(CONFIG_DUMMY_SENSOR)
     dummy_sensor_stop_streaming();
+    sd_card_stream_stopped();
   #else
     LOG_WRN("Dummy sensor not built (CONFIG_DUMMY_SENSOR=n) - ignoring STOP_DUMMY_STREAMING");
   #endif
-  #if defined CONFIG_WI_FI
-    /* TODO: print WiFi transport stats */
-  #else
-    /* TODO: print WiFi transport stats */
-    ble_print_packet_stats(); /* Print BLE packet stats */
-  #endif
+    if (communication_medium == WIFI) {
+      /* TODO: print WiFi transport stats */
+    } else if (medium_has_ble(communication_medium)) {
+      ble_print_packet_stats(); /* Print BLE packet stats */
+    }
     break;
+
+  /* SD write-path isolation test -- see connectivity_commands.h and
+   * sd_card_appl.c's "SD write-path isolation test" section. Independent
+   * of the dummy sensor above: no sensor timing/handshake involved.
+   * Only built with CONFIG_NRF_SD (sd_fill_test_* live in sd_card_appl.c). */
+#if defined(CONFIG_NRF_SD)
+  case START_SD_FILL_TEST: {
+    LOG_INF("Ping START_SD_FILL_TEST");
+    uint32_t period_ms = SD_FILL_TEST_DEFAULT_PERIOD_MS;
+    if (size > 2) {
+      period_ms = sd_fill_test_decode_period(data[1], data[2]);
+    } else {
+      LOG_WRN("START_SD_FILL_TEST without a period value - defaulting to %u ms", period_ms);
+    }
+    sd_fill_test_start(period_ms);
+    break;
+  }
+
+  case STOP_SD_FILL_TEST:
+    LOG_INF("Ping STOP_SD_FILL_TEST");
+    sd_fill_test_stop();
+    break;
+
+  case SET_SD_FILL_PERIOD_MS:
+    LOG_INF("Ping SET_SD_FILL_PERIOD_MS");
+    if (size > 2) {
+      sd_fill_test_set_period_ms(sd_fill_test_decode_period(data[1], data[2]));
+    } else {
+      LOG_WRN("SET_SD_FILL_PERIOD_MS without a period value - ignored");
+    }
+    break;
+#endif /* CONFIG_NRF_SD */
 
   case START_EEG_STREAMING:
     LOG_INF("Ping START_EEG_STREAMING");
@@ -249,30 +366,38 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
       // Call recursively the function to handle the extra data as a new command
       handle_connectivity_command(extra_data, size - 6);
     }
-  #ifndef CONFIG_WI_FI
-    ble_reset_packet_counters(); /* Reset BLE packet counters for new session */
-  #else
-    if (nrf_esp_comm_state != NRF_ESP_IDLE) {
-        LOG_INF("NRF-ESP communication state is not idle (current state: %d) - new streaming session may be delayed until current communication is complete.", nrf_esp_comm_state);
+    if (medium_has_ble(communication_medium)) {
+      ble_reset_packet_counters(); /* Reset BLE packet counters for new session */
     }
-    nrf_esp_comm_state = SEND_TO_ESP; // Set state to allow sending data to ESP
+  #if defined(CONFIG_WI_FI)
+    if (communication_medium == WIFI) {
+      if (nrf_esp_comm_state != NRF_ESP_IDLE) {
+          LOG_INF("NRF-ESP communication state is not idle (current state: %d) - new streaming session may be delayed until current communication is complete.", nrf_esp_comm_state);
+      }
+      nrf_esp_comm_state = SEND_TO_ESP; // Set state to allow sending data to ESP
+    }
   #endif
+    sd_card_stream_started();
     eeg_start_streaming(&ads_config[0]);
     break;
 
   case STOP_EEG_STREAMING:
     LOG_INF("Ping STOP_EEG_STREAMING");
     eeg_stop_streaming();
+    sd_card_stream_stopped();
     if(size > 1) {
       LOG_INF("Received extra data for STOP_EEG_STREAMING: %d bytes", size - 1);
       uint8_t *extra_data = data + 1;
       // Call recursively the function to handle the extra data as a new command
       handle_connectivity_command(extra_data, size - 1);
     }
-  #ifndef CONFIG_WI_FI
-    ble_print_packet_stats(); /* Print BLE packet stats */
-  #else
-    nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+    if (medium_has_ble(communication_medium)) {
+      ble_print_packet_stats(); /* Print BLE packet stats */
+    }
+  #if defined(CONFIG_WI_FI)
+    else if (communication_medium == WIFI) {
+      nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+    }
   #endif
     break;
 
@@ -290,40 +415,48 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
       // Call recursively the function to handle the extra data as a new command
       handle_connectivity_command(extra_data, size - 6);
     }
-  #ifndef CONFIG_WI_FI
-    ble_reset_packet_counters(); /* Reset packet counters for new session */
-  #else
-    if (nrf_esp_comm_state != NRF_ESP_IDLE) {
-        LOG_INF("NRF-ESP communication state is not idle (current state: %d) - new streaming session may be delayed until current communication is complete.", nrf_esp_comm_state);
+    if (medium_has_ble(communication_medium)) {
+      ble_reset_packet_counters(); /* Reset packet counters for new session */
     }
-    nrf_esp_comm_state = SEND_TO_ESP; // Set state to allow sending data to ESP
+  #if defined(CONFIG_WI_FI)
+    if (communication_medium == WIFI) {
+      if (nrf_esp_comm_state != NRF_ESP_IDLE) {
+          LOG_INF("NRF-ESP communication state is not idle (current state: %d) - new streaming session may be delayed until current communication is complete.", nrf_esp_comm_state);
+      }
+      nrf_esp_comm_state = SEND_TO_ESP; // Set state to allow sending data to ESP
+    }
   #endif
     LOG_INF("Starting EMG streaming");
+    sd_card_stream_started();
     emg_start_streaming(&ads_config[0]);
     break;
 
   case STOP_EMG_STREAMING:
     LOG_INF("Ping STOP_EMG_STREAMING");
     emg_stop_streaming();
+    sd_card_stream_stopped();
     if(size > 1) {
       LOG_INF("Received extra data for STOP_EMG_STREAMING: %d bytes", size - 1);
       uint8_t *extra_data = data + 1;
       // Call recursively the function to handle the extra data as a new command
       handle_connectivity_command(extra_data, size - 1);
     }
-  #ifndef CONFIG_WI_FI
-    ble_print_packet_stats(); /* Print BLE packet stats */
-  #else
-    nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+    if (medium_has_ble(communication_medium)) {
+      ble_print_packet_stats(); /* Print BLE packet stats */
+    }
+  #if defined(CONFIG_WI_FI)
+    else if (communication_medium == WIFI) {
+      nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+    }
   #endif
     break;
 
   case START_PPG_STREAMING:
     #if defined(CONFIG_SENSOR_PPG_NEW)
     LOG_INF("Ping START_PPG_STREAMING");
-  #ifndef CONFIG_WI_FI
-    ble_reset_packet_counters();
-  #endif
+    if (medium_has_ble(communication_medium)) {
+      ble_reset_packet_counters();
+    }
     {
       /*
        * Payload layout (bytes after command code 39):
@@ -360,6 +493,7 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
         .proximity_enable = (n > 11) ? d[11] : 0,   /* default off */
       };
 
+      sd_card_stream_started();
       ppg_new_start_streaming(&pcfg);
     }
     #endif
@@ -369,6 +503,7 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     #if defined(CONFIG_SENSOR_PPG_NEW)
     LOG_INF("Ping STOP_PPG_STREAMING");
     ppg_new_stop_streaming();
+    sd_card_stream_stopped();
     #endif
     break;
 
@@ -377,6 +512,7 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
       LOG_INF("Ping START_WULPUS_STREAMING");
 
       #if defined(CONFIG_WI_FI)
+      if (communication_medium == WIFI) {
         // ESP relay accumulates the whole config+start sequence and sends it
         // as one control frame, so both packages are already back-to-back
         // in data[] -- no need to wait for a second, separate dispatch.
@@ -391,19 +527,21 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
         wulpus_set_msp_config(&data[1 + MSP_RESTART_PCK_LEN], MSP_RESTART_PCK_LEN);
         LOG_INF("WULPUS config package forwarded to wulpus_set_msp_config");
         wulpus_cfg_sent = true; // Set the flag to indicate that the WULPUS config has been sent to the MSP430
-
-      #else
-        // BLE streaming -- this message is the 1-byte opcode alone; the real
-        // restart/conf packages arrive later as their own separate messages,
-        // forwarded to wulpus_set_msp_config via default: below once
-        // wulpus_restart_rcv is set. Calling wulpus_set_msp_config here too
-        // used to read past this message into stale bytes left over from
-        // whatever BLE write preceded it, which armed HOST_LINK_RDY on
-        // garbage on every restart after the first.
-        LOG_INF("WULPUS start received; awaiting restart/conf packages");
+      } else
       #endif
+      {
+        // BLE-channel streaming (BLE, SD, SD_AND_BLE) -- this message is the
+        // 1-byte opcode alone; the real restart/conf packages arrive later as
+        // their own separate messages, forwarded to wulpus_set_msp_config via
+        // default: below once wulpus_restart_rcv is set. Calling
+        // wulpus_set_msp_config here too used to read past this message into
+        // stale bytes left over from whatever BLE write preceded it, which
+        // armed HOST_LINK_RDY on garbage on every restart after the first.
+        LOG_INF("WULPUS start received; awaiting restart/conf packages");
+      }
 
       wulpus_restart_rcv = true; // Set the flag to indicate that a restart command has been received
+      sd_card_stream_started();  /* SD session file open before frames are forwarded */
       wulpus_start();
     #endif
     break;
@@ -412,6 +550,7 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     #if defined(CONFIG_SENSOR_WULPUS)
       LOG_INF("Ping STOP_WULPUS_STREAMING");
       wulpus_stop();
+      sd_card_stream_stopped();
       /* Do NOT clear wulpus_restart_rcv here: the host's stop sequence sends
        * a trailing restart package (BLE-fragmented, arriving via default:
        * below) right after this command, meant as the MSP430's stop/reset
@@ -423,19 +562,23 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
        * which re-sets it to true anyway.
        */
       #if defined(CONFIG_WI_FI)
-        nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+        if (communication_medium == WIFI) {
+          nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+        }
       #endif
     #endif
     break;
 
   case START_MIC_STREAMING:
     LOG_INF("Ping START_MIC_STREAMING");
+    sd_card_stream_started();
     mic_start_streaming();
     break;
 
   case STOP_MIC_STREAMING:
     LOG_INF("Ping STOP_MIC_STREAMING");
-    mic_stop_streaming(); 
+    mic_stop_streaming();
+    sd_card_stream_stopped();
     break;
 
   case START_EEG_MIC_STREAMING:
@@ -443,12 +586,13 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     // the other bytes are the ads configuration
     memcpy(ads_config, data + 1, 5);
     LOG_INF("Received ADS configuration: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X", ads_config[0], ads_config[1], ads_config[2], ads_config[3], ads_config[4]);
-    #ifndef CONFIG_WI_FI
+    if (medium_has_ble(communication_medium)) {
       ble_reset_packet_counters(); /* Reset packet counters for new session */
-    #else
-    /* TODO: reset WiFi transport packet counters */
-    #endif
+    } else if (communication_medium == WIFI) {
+      /* TODO: reset WiFi transport packet counters */
+    }
     sync_begin(2);               /* Setup sync barrier for 2 subsystems (EEG + MIC) */
+    sd_card_stream_started();
     mic_start_streaming();
     eeg_start_streaming(&ads_config[0]);
     break;
@@ -457,24 +601,26 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     LOG_DBG("Ping STOP_EEG_MIC_STREAMING");
     mic_stop_streaming();
     eeg_stop_streaming();
+    sd_card_stream_stopped();
 
-  #ifndef CONFIG_WI_FI
-    ble_print_packet_stats(); /* Print BLE packet stats */
-  #else
-    /* TODO: print WiFi transport stats */
-  #endif
+    if (medium_has_ble(communication_medium)) {
+      ble_print_packet_stats(); /* Print BLE packet stats */
+    } else if (communication_medium == WIFI) {
+      /* TODO: print WiFi transport stats */
+    }
     sync_reset();             /* Clean up sync state */
     break;
 
 
   case START_STREAMING_ALL:
     LOG_DBG("Ping START_STREAMING_ALL");
-  #ifndef CONFIG_WI_FI
-    ble_reset_packet_counters(); /* Reset BLE packet counters for new session */
-  #else
-    /* TODO: reset WiFi transport packet counters */
-  #endif
+    if (medium_has_ble(communication_medium)) {
+      ble_reset_packet_counters(); /* Reset BLE packet counters for new session */
+    } else if (communication_medium == WIFI) {
+      /* TODO: reset WiFi transport packet counters */
+    }
     sync_begin(3);               /* Setup sync barrier for 2 subsystems (EEG + MIC + IMU) */
+    sd_card_stream_started();
     mic_start_streaming();
     eeg_start_streaming(&ads_config[0]);
     imu_start_streaming();
@@ -485,23 +631,26 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     mic_stop_streaming();
     eeg_stop_streaming();
     imu_stop_streaming();
+    sd_card_stream_stopped();
 
-  #ifndef CONFIG_WI_FI
-    ble_print_packet_stats(); /* Print BLE packet stats */
-  #else
-    /* TODO: print WiFi transport stats */
-  #endif
+    if (medium_has_ble(communication_medium)) {
+      ble_print_packet_stats(); /* Print BLE packet stats */
+    } else if (communication_medium == WIFI) {
+      /* TODO: print WiFi transport stats */
+    }
     sync_reset();             /* Clean up sync state */
     break;
 
 
   case START_IMU_STREAMING:
     LOG_DBG("Ping START_IMU_STREAMING");
+    sd_card_stream_started();
     imu_start_streaming();
     break;
   case STOP_IMU_STREAMING:
     LOG_DBG("Ping STOP_IMU_STREAMING");
     imu_stop_streaming();
+    sd_card_stream_stopped();
     break;
 
   /* EMG + IMU together, released by one sync barrier (EMG waits on
@@ -517,15 +666,19 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     memcpy(ads_config, data + 1, 5);
     LOG_INF("Received ADS configuration: 0x%02X 0x%02X 0x%02X 0x%02X 0x%02X", ads_config[0],
             ads_config[1], ads_config[2], ads_config[3], ads_config[4]);
-  #ifndef CONFIG_WI_FI
-    ble_reset_packet_counters(); /* Reset packet counters for new session */
-  #else
-    if (nrf_esp_comm_state != NRF_ESP_IDLE) {
-        LOG_INF("NRF-ESP communication state is not idle (current state: %d) - new streaming session may be delayed until current communication is complete.", nrf_esp_comm_state);
+    if (medium_has_ble(communication_medium)) {
+      ble_reset_packet_counters(); /* Reset packet counters for new session */
     }
-    nrf_esp_comm_state = SEND_TO_ESP; // Set state to allow sending data to ESP
+  #if defined(CONFIG_WI_FI)
+    if (communication_medium == WIFI) {
+      if (nrf_esp_comm_state != NRF_ESP_IDLE) {
+          LOG_INF("NRF-ESP communication state is not idle (current state: %d) - new streaming session may be delayed until current communication is complete.", nrf_esp_comm_state);
+      }
+      nrf_esp_comm_state = SEND_TO_ESP; // Set state to allow sending data to ESP
+    }
   #endif
     sync_begin(2);               /* Sync barrier for 2 subsystems (EMG + IMU) */
+    sd_card_stream_started();    /* one SD session count for the pair */
     imu_start_streaming();
     emg_start_streaming(&ads_config[0]);
     break;
@@ -537,10 +690,14 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     LOG_INF("Ping STOP_EMG_IMU_STREAMING");
     emg_stop_streaming();
     imu_stop_streaming();
-  #ifndef CONFIG_WI_FI
-    ble_print_packet_stats(); /* Print BLE packet stats */
-  #else
-    nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+    sd_card_stream_stopped();
+    if (medium_has_ble(communication_medium)) {
+      ble_print_packet_stats(); /* Print BLE packet stats */
+    }
+  #if defined(CONFIG_WI_FI)
+    else if (communication_medium == WIFI) {
+      nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+    }
   #endif
     sync_reset();             /* Clean up sync state */
     break;
@@ -567,18 +724,20 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
 
   case START_MMWAVE_STREAMING:
     LOG_INF("Ping START_MMWAVE_STREAMING");
-    #ifndef CONFIG_WI_FI
-    ble_reset_packet_counters(); /* Reset packet counters for new session */
-    #endif
+    if (medium_has_ble(communication_medium)) {
+      ble_reset_packet_counters(); /* Reset packet counters for new session */
+    }
+    sd_card_stream_started();
     mmWave_start_streaming();
     break;
 
   case STOP_MMWAVE_STREAMING:
     LOG_INF("Ping STOP_MMWAVE_STREAMING");
     mmWave_stop_streaming();
-    #ifndef CONFIG_WI_FI
-    ble_print_packet_stats(); /* Print BLE packet stats */
-    #endif
+    sd_card_stream_stopped();
+    if (medium_has_ble(communication_medium)) {
+      ble_print_packet_stats(); /* Print BLE packet stats */
+    }
     break;
 
   /* The three setters below take their value from data[1]; a caller that can
@@ -611,6 +770,60 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
     break;
 #endif /* CONFIG_SENSOR_MMWAVE */
 
+  /* Conditional case labels, same reason as the mmWave block above: without
+   * the Sense-Trigger, opcodes 57/58 keep falling through to default:.
+   * Payload bytes are 1-based (never 0x00), see sense_trigger_appl.h:
+   *   START: [57, edge, (trigger)]   STOP: [58, (trigger)] */
+#if defined(CONFIG_SENSOR_SENSE_TRIGGER)
+  case START_SENSE_STREAMING: {
+    LOG_INF("Ping START_SENSE_STREAMING");
+    uint8_t edge = (size > 1) ? data[1] : SENSE_EDGE_RISING;
+
+    if (medium_has_ble(communication_medium)) {
+      ble_reset_packet_counters(); /* Reset packet counters for new session */
+    }
+  #if defined(CONFIG_WI_FI)
+    if (communication_medium == WIFI) {
+      nrf_esp_comm_state = SEND_TO_ESP; // Set state to allow sending data to ESP
+    }
+  #endif
+
+    /* Arm SENSE before raising TRIGGER: the external system's first sync
+     * edge may follow the trigger immediately */
+    sd_card_stream_started();
+    if (sense_start_streaming(edge) != 0) {
+      sd_card_stream_stopped();
+      break;
+    }
+    if (size > 2) {
+      sense_trigger_set(data[2]);
+    }
+    break;
+  }
+
+  case STOP_SENSE_STREAMING:
+    LOG_INF("Ping STOP_SENSE_STREAMING");
+
+    /* Release TRIGGER first, then disarm SENSE and flush the queued events
+     * before the SD session closes */
+    if (size > 1) {
+      sense_trigger_set(data[1]);
+    }
+    if (sense_stop_streaming() != -EALREADY) {
+      sd_card_stream_stopped();
+    }
+
+    if (medium_has_ble(communication_medium)) {
+      ble_print_packet_stats(); /* Print BLE packet stats */
+    }
+  #if defined(CONFIG_WI_FI)
+    else if (communication_medium == WIFI) {
+      nrf_esp_comm_state = NRF_ESP_IDLE; // Reset state to idle to block sending data to ESP
+    }
+  #endif
+    break;
+#endif /* CONFIG_SENSOR_SENSE_TRIGGER */
+
   default:
   not_a_command:
     /*
@@ -620,6 +833,7 @@ void handle_connectivity_command(const uint8_t *data, uint16_t size) {
      */
     #if defined(CONFIG_SENSOR_WULPUS)
         if (wulpus_restart_rcv == true) {
+          LOG_INF("Default WULPUS command handler"); 
           LOG_INF("Received WULPUS configuration after restart command, forwarding to wulpus_set_msp_config");
           wulpus_set_msp_config(data, size);
         }

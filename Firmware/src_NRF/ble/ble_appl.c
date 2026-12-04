@@ -55,7 +55,10 @@ K_MSGQ_DEFINE(nus_rx_msgq, sizeof(ble_nus_data_t), NUS_RX_QUEUE_SIZE, 4);
 #define BLE_SEND_STACK_SIZE 2048
 #define BLE_SEND_PRIORITY 5
 
-#define BLE_RECEIVE_STACK_SIZE 2048
+/* 4096, not 2048: SET_BOARD_CONFIG runs the SD mount (sd_card_init() ->
+ * disk_access_init()/fs_mount()) and the WiFi handshake in this thread --
+ * same margin as CONFIG_MAIN_STACK_SIZE, where that code ran before. */
+#define BLE_RECEIVE_STACK_SIZE 4096
 #define BLE_RECEIVE_PRIORITY 4
 
 ble_nus_data_t ble_data_available;
@@ -184,7 +187,22 @@ void add_data_to_send_buffer(uint8_t *data, uint16_t size) {
 
   ret = k_msgq_put(&send_msgq, &packet, K_NO_WAIT);
   if (ret != 0) {
-    LOG_ERR("Send message queue overflow! Data not sent: %d (err %d)", data, ret);
+    /* Rate-limited: at high stream rates one log per drop floods the log
+     * thread (CPU load during throughput tests). ISR-safe: counters +
+     * k_uptime_get_32() only. */
+    static uint32_t drops_total;
+    static uint32_t drops_since_log;
+    static uint32_t last_log_ms;
+    uint32_t now_ms = k_uptime_get_32();
+
+    drops_total++;
+    drops_since_log++;
+    if ((now_ms - last_log_ms) >= 1000U) {
+      LOG_ERR("Send message queue overflow! %u packet(s) dropped since last report (total %u, err %d)",
+              drops_since_log, drops_total, ret);
+      drops_since_log = 0;
+      last_log_ms = now_ms;
+    }
   } else {
     LOG_DBG("Data enqueued for sending: %d", data);
   }
@@ -195,11 +213,18 @@ uint32_t send_buffer_free(void) {
 }
 
 
-#ifndef CONFIG_WI_FI
+/* Unconditional regardless of CONFIG_WI_FI: BLE must always be listening,
+ * since communication_medium (the GUI's transport choice) is now a runtime
+ * decision, not a build-time one -- the very first command that sets it
+ * (SET_BOARD_CONFIG) can only arrive over BLE, and communication_medium can
+ * still resolve to BLE even in a build where CONFIG_WI_FI=y. Previously
+ * gated on #ifndef CONFIG_WI_FI, back when that flag meant "this build only
+ * ever uses WiFi/SD", not "this build's WiFi/SD code is available for the
+ * GUI to pick at runtime". */
+
 /* BLE Send Thread Definition */
 K_THREAD_DEFINE(ble_send_tid, BLE_SEND_STACK_SIZE, ble_send_thread, NULL, NULL, NULL, BLE_SEND_PRIORITY, 0, 0);
 
 /* BLE Receive Thread Definition */
 K_THREAD_DEFINE(ble_receive_tid, BLE_RECEIVE_STACK_SIZE, process_received_data_thread, NULL, NULL, NULL,
                 BLE_RECEIVE_PRIORITY, 0, 0);
-#endif

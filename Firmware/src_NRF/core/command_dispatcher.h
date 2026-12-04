@@ -52,4 +52,35 @@
  */
 void handle_connectivity_command(const uint8_t *data, uint16_t size);
 
+/**
+ * @brief Send a command reply on the channel the command came from.
+ * - from the BLE receive thread -> BLE, in every medium
+ * - otherwise: ESP relay in WIFI mode, BLE in all other media
+ * - never to SD (only stream data follows the medium)
+ *
+ * @param data Packet bytes to send.
+ * @param size Number of bytes in data.
+ */
+void dispatch_data(uint8_t *data, uint16_t size);
+
+/**
+ * @brief Queue a streaming sensor packet for whichever transport(s) the GUI
+ * selected via SET_BOARD_CONFIG (communication_medium, connectivity_commands.h).
+ *
+ * Replaces the old #if CONFIG_WI_FI / #else compile-time choice between
+ * add_data_to_send_buffer() (BLE) and add_data_to_esp_send_buffer() (ESP
+ * relay) at sensor streaming call sites (afe/ads_spi_data.c,
+ * sensors/mic/mic_appl.c, etc.). Unlike dispatch_data(), both underlying
+ * functions here are non-blocking queue-puts (K_NO_WAIT) -- safe to call
+ * from ISR context (ads_spi_data.c does), which send_data_ble() is not
+ * documented to be. Do not use dispatch_data() at a streaming call site.
+ *
+ * SD*: sd_card_queue_data(); SD_AND_BLE(_PREVIEW) also BLE, skipped while
+ * BLE is disconnected (the SD recording continues).
+ *
+ * @param data Packet bytes to send.
+ * @param size Number of bytes in data.
+ */
+void dispatch_stream_data(uint8_t *data, uint16_t size);
+
 #endif // COMMAND_DISPATCHER_H
