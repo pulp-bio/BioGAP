@@ -144,4 +144,11 @@ void ads_drdy_callback_b(void);
  */
 void process_ads_data(void);
 
+/**
+ * @brief Drop any partial packet left by the previous session
+ *
+ * Called by ads_start() before the devices start converting.
+ */
+void ads_data_reset(void);
+
 #endif // ADS_SPI_DATA_H

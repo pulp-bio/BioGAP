@@ -273,6 +273,24 @@ void ads_spim_handler_done(void) {
 }
 
 /**
+ * @brief Start the next session on an empty packet
+ *
+ * A session that stops mid-packet leaves the per-device sample counters
+ * (and the serviced/ready flags) where they were, so the next session's
+ * first packet would carry the old session's timestamp and samples.
+ * Call before the devices start converting.
+ */
+void ads_data_reset(void) {
+  ads_a_counter = 0;
+  ads_b_counter = 0;
+  exg_packet_timestamp = 0;
+  ads_a_data_ready = false;
+  ads_b_data_ready = false;
+  ads_a_served = true;
+  ads_b_served = true;
+}
+
+/**
  * @brief DRDY interrupt callback for ADS1298_A
  *
  * Signals that new data is available and increments debug counter.

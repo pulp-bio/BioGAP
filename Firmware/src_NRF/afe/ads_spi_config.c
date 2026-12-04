@@ -265,6 +265,8 @@ void ads_stop() {
  * @note DRDY interrupts will begin firing once conversion starts
  */
 void ads_start() {
+  ads_data_reset();
+
   pr_word[0] = _START;
   pr_word[1] = _RDATAC;
   spi_xfer_done = false;
