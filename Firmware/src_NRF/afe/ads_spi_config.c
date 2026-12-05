@@ -246,6 +246,8 @@ void ads_stop() {
   ads1298_write_spi(1, ADS1298_B);
   while (spi_xfer_done == false)
     ;
+
+  ads_report_missed();
 }
 
 /**

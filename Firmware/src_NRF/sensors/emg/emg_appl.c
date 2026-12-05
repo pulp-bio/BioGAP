@@ -68,6 +68,17 @@ LOG_MODULE_REGISTER(emg_appl, LOG_LEVEL_INF);
 
 #define EMG_THREAD_STACK_SIZE 2048
 #define EMG_THREAD_PRIORITY 5
+
+/* At 2 kSPS the read loop runs at a meta-IRQ priority
+ * (CONFIG_NUM_METAIRQ_PRIORITIES). The ADS1298 have no FIFO, so a sample pair
+ * must be read before the next DRDY (500 us at 2 kHz). At an ordinary priority
+ * the read waits behind cooperative work such as the Bluetooth host's RX
+ * workqueue, and conversions are lost. The loop sleeps on the DRDY semaphore
+ * and runs ~130 us per pair. Other rates keep EMG_THREAD_PRIORITY: slower ones
+ * do not need it, and from 8 kSPS a pair takes longer than the DRDY period, so
+ * a meta-IRQ loop would never block and would starve Bluetooth (and STOP). */
+BUILD_ASSERT(CONFIG_NUM_METAIRQ_PRIORITIES > 0, "EMG streaming needs a meta-IRQ priority");
+#define EMG_READ_METAIRQ_DR 4 /* CONFIG1 DR code of 2 kSPS (HR mode) */
 /*==============================================================================
  * Static Variables
  *============================================================================*/
@@ -86,6 +97,7 @@ static emg_config_t emg_config = {
     .gain = 0x10
 };
 static bool first_run = true;
+static bool emg_read_metairq;
 
 /*==============================================================================
  * Static Function Declarations
@@ -152,6 +164,7 @@ int emg_start_streaming(uint8_t *ads_config) {
 
   emg_state = EMG_STATE_STARTING;
   emg_keep_running = true;
+  emg_read_metairq = ads_config[0] == EMG_READ_METAIRQ_DR;
   emg_buf_idx = 0;
   emg_pkt_counter = 0;
 
@@ -272,9 +285,13 @@ static void emg_streaming_thread(void *arg1, void *arg2, void *arg3) {
     emg_state = EMG_STATE_STREAMING;
     ads_set_function(ADS_READ);
 
+    if (emg_read_metairq) {
+      k_thread_priority_set(k_current_get(), K_HIGHEST_THREAD_PRIO);
+    }
     while (emg_keep_running) {
       process_ads_data();
     }
+    k_thread_priority_set(k_current_get(), EMG_THREAD_PRIORITY);
 
     LOG_INF("EMG streaming thread stopping");
     ads_set_function(ADS_STILL);

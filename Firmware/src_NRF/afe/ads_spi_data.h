@@ -151,4 +151,11 @@ void process_ads_data(void);
  */
 void ads_data_reset(void);
 
+/**
+ * @brief Log and clear the session's count of missed conversions
+ *
+ * Called by ads_stop() at the end of every streaming session.
+ */
+void ads_report_missed(void);
+
 #endif // ADS_SPI_DATA_H
