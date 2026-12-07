@@ -57,6 +57,25 @@ static struct fs_mount_t mnt_pt = {
 	.mnt_point = SD_MNT_POINT,
 };
 
+#if defined(CONFIG_BIOGAP_USB_FILES)
+K_MUTEX_DEFINE(sd_fs_mutex);
+
+int sd_card_init_no_format(void)
+{
+	mnt_pt.flags |= FS_MOUNT_FLAG_NO_FORMAT;
+	int ret = sd_card_init();
+	mnt_pt.flags &= ~FS_MOUNT_FLAG_NO_FORMAT;
+
+	if (ret != 0 && sd_init_success) {
+		/* Mounted, but no session file name: undo it, so that a recording
+		 * request later starts from the beginning. */
+		fs_unmount(&mnt_pt);
+		sd_init_success = false;
+	}
+	return ret;
+}
+#endif
+
 int sd_card_init(void)
 {
 	int ret;

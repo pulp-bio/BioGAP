@@ -55,6 +55,9 @@
 #if defined(CONFIG_SENSOR_MMWAVE)
 #include "sensors/mmWave/mmWave_appl.h"
 #endif
+#if defined(CONFIG_BIOGAP_USB_FILES)
+#include "usb/usb_files.h"
+#endif
 
 LOG_MODULE_REGISTER(board_init, LOG_LEVEL_INF);
 
@@ -145,6 +148,9 @@ int board_init(void) {
   if (usb_enable(NULL)) {
     return 1;
   }
+#if defined(CONFIG_BIOGAP_USB_FILES) && !defined(CONFIG_BIOGAP_USB_STREAM)
+  usb_files_port_init();
+#endif
   LOG_INF("USB enabled");
 
   pwr_charge_enable();

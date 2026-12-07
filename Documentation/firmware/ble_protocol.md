@@ -43,10 +43,39 @@ The BioGAP firmware uses a custom command protocol over the Nordic UART Service 
 | 54 | `STOP_EMG_IMU_STREAMING` | Stop EMG + IMU |
 | 57 | `START_SENSE_STREAMING` | Arm the Sense-Trigger SENSE input; `[1]` edge 1/2/3 (rising/falling/both), optional `[2]` TRIGGER level 1 = low / 2 = high (`CONFIG_SENSOR_SENSE_TRIGGER`) |
 | 58 | `STOP_SENSE_STREAMING` | Optional `[1]` TRIGGER level, then disarm SENSE and flush remaining events |
+| 60, 61 | – | Used on USB only, see [SD card files over USB](#sd-card-files-over-usb). Don't assign them |
 
 The canonical list is [`ble/ble_commands.h`](../../Firmware/src_NRF/ble/ble_commands.h) — check it before
 assigning a new code, since several of the codes above only exist in
 shield-specific builds and are easy to miss.
+
+## SD card files over USB
+
+With `CONFIG_BIOGAP_USB_FILES` (on in `prj.conf`) a PC can list, copy and delete the
+recordings on the SD card through the board's USB serial port, with the BioGAP SD readout
+tool. There is no BLE command for it, and it changes no BLE command or packet.
+
+- CDC-ACM port, VID `0x1915` / PID `0x5B10`, product "BioGAP". MCUboot's USB recovery and
+  the BLE dongle use PID `0x520F`.
+- Request: one SLIP frame (RFC 1055) with `0x3C` (60), version 1, `u16` sequence number, `u8` operation,
+  data, CRC-32. Reply: one or more SLIP frames with `0x3D` (61), version, sequence number,
+  operation, `u8` status, `u8` flags (bit 0: last reply), data, CRC-32. Little-endian.
+- Operations: 1 HELLO, 2 CARD_INFO, 3 LIST, 4 STAT, 5 READ, 6 DELETE, 7 ABORT; 8 is reserved.
+- All bytes are defined in `docs/protocol.md` of the BioGAP-SD-readout repository.
+
+Behaviour on the board:
+
+- Recording and streaming win. While any stream runs, the card is not touched and the host
+  gets BUSY. A copy that is running when a stream starts ends with BUSY after the current 8 kB block.
+  A free-space scan, a delete or a seek in a large file is finished first, which can delay the start
+  by seconds on a large card.
+- The card is mounted on the first request that needs it, always without formatting. The
+  mount by `SET_BOARD_CONFIG` still formats a card without a FAT/exFAT file system, as before.
+- The card stays mounted until reboot. Restart the board after changing the card. With
+  `CONFIG_WI_FI`, the WiFi medium is refused until reboot as well (shared pins).
+- A card whose highest session number is 9999 or more can't be mounted, as for recording (IO_ERROR).
+- Only `session_<1-6 digits>.bin` in the root folder can be deleted, and only if its size is
+  the one the host expects.
 
 ## Command Flow Examples
 

@@ -54,4 +54,13 @@ bool medium_streams_idle(void);
  */
 uint8_t medium_set(uint8_t medium, uint8_t exg);
 
+/**
+ * @brief Mount the SD card for the USB file access (CONFIG_BIOGAP_USB_FILES).
+ * - never formats the card; the medium does not change
+ * - call with sd_fs_lock() held and only while medium_streams_idle()
+ * @return 0 if mounted (already or now), -EACCES if the WiFi shield uses the
+ *         pins, -ENODEV if there is no FAT/exFAT, other errno: no card or error
+ */
+int medium_sd_mount_no_format(void);
+
 #endif // MEDIUM_H

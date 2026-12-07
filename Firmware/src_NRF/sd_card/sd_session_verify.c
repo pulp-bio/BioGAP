@@ -166,6 +166,10 @@ void sd_session_verify(const char *path) {
   while (true) {
     /* Refill whenever less than one max-size packet is buffered. */
     if (!eof && (len - pos) < V_MAX_PKT) {
+      /* The write thread holds the lock: let a waiting session start. A USB
+       * host can delete this file here; the result is then wrong. */
+      sd_fs_unlock();
+      sd_fs_lock();
       if (session_file_open) {
         aborted = true;
         break;

@@ -366,6 +366,19 @@ config SD_SESSION_VERIFY
 	  for the PASS/FAIL line before restarting. See
 	  sd_card/sd_session_verify.h.
 
+config BIOGAP_USB_FILES
+	bool "SD card file access over USB (list, copy, delete)"
+	depends on NRF_SD && USB_CDC_ACM
+	default n
+	select UART_LINE_CTRL
+	help
+	  Lets a PC list, copy and delete the recordings on the SD card through
+	  the board's CDC-ACM port (usb/usb_files.c), with the BioGAP SD readout
+	  tool. Nothing changes until a host opens the port and sends a request.
+	  Recording and streaming win: the host gets BUSY while one runs.
+	  The card is never formatted from here.
+	  The port must not also carry the console (CONFIG_UART_CONSOLE=n).
+
 config BLE_PREVIEW_EXG_HZ
 	int "BLE preview rate for EXG (samples/s)"
 	range 1 4000

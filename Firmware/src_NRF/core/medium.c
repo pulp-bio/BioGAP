@@ -152,8 +152,8 @@ SYS_INIT(sd_cs_release_at_boot, APPLICATION, 99);
 #endif
 
 /* Mount once per boot; retried on the next request if it failed (card
- * inserted later). */
-static int sd_ensure_mounted(void) {
+ * inserted later). init: sd_card_init() or sd_card_init_no_format(). */
+static int sd_ensure_mounted(int (*init)(void)) {
   if (sd_mounted) {
     return 0;
   }
@@ -180,7 +180,7 @@ static int sd_ensure_mounted(void) {
 #endif
 
   LOG_INF("Initializing SD card...");
-  ret = sd_card_init();
+  ret = init();
   if (ret != 0) {
     LOG_ERR("SD card init failed: %d", ret);
 #if SD_CS_RELEASE
@@ -195,6 +195,15 @@ static int sd_ensure_mounted(void) {
   sd_mounted = true;
   return 0;
 }
+
+#if defined(CONFIG_BIOGAP_USB_FILES)
+int medium_sd_mount_no_format(void) {
+  if (communication_medium == WIFI || wifi_up) {
+    return -EACCES; /* shared pins, see medium_set() */
+  }
+  return sd_ensure_mounted(sd_card_init_no_format);
+}
+#endif
 #endif
 
 #if defined(CONFIG_WI_FI)
@@ -263,13 +272,17 @@ uint8_t medium_set(uint8_t medium, uint8_t exg) {
   case WIFI:
 #if defined(CONFIG_WI_FI)
     /* P0.14-16: SD SPIM3 vs ESP CS/DRDY/SD CS (shared pins) */
+    sd_fs_lock(); /* the USB file access must not mount the card meanwhile */
     if (medium_has_sd(communication_medium) || sd_mounted) {
       LOG_ERR("WiFi refused: SD shield active this boot (shared pins), reboot first");
+      sd_fs_unlock();
       return BOARD_CFG_RESULT_HW_FAIL;
     }
     if (wifi_bringup_once(exg) != 0) {
+      sd_fs_unlock();
       return BOARD_CFG_RESULT_HW_FAIL;
     }
+    sd_fs_unlock();
     break;
 #else
     LOG_ERR("WiFi requested, but CONFIG_WI_FI is not compiled into this firmware");
@@ -284,8 +297,13 @@ uint8_t medium_set(uint8_t medium, uint8_t exg) {
       LOG_ERR("SD refused: WiFi shield active this boot (shared pins), reboot first");
       return BOARD_CFG_RESULT_HW_FAIL;
     }
-    if (sd_ensure_mounted() != 0) {
-      return BOARD_CFG_RESULT_HW_FAIL;
+    {
+      sd_fs_lock();
+      int ret = sd_ensure_mounted(sd_card_init);
+      sd_fs_unlock();
+      if (ret != 0) {
+        return BOARD_CFG_RESULT_HW_FAIL;
+      }
     }
     break;
 #else

@@ -51,4 +51,11 @@
  */
 int sd_card_init(void);
 
+/**
+ * @brief sd_card_init() for the USB file access (CONFIG_BIOGAP_USB_FILES): a
+ * card without a FAT/exFAT file system is refused (-ENODEV) instead of
+ * formatted. Later sd_card_init() calls are not affected.
+ */
+int sd_card_init_no_format(void);
+
 #endif // SD_CARD_INIT_H
