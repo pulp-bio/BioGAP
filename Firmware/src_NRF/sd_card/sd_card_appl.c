@@ -198,6 +198,8 @@ static void sd_card_write_thread(void *arg1, void *arg2, void *arg3) {
     }
 
     if (k_sem_take(&sd_flush_request_sem, K_NO_WAIT) == 0) {
+      sd_fs_lock();
+
       /* Drain whatever's still queued before closing -- packets enqueued
        * right before the stream stopped must not be lost. */
       sd_packet_t remaining;
@@ -229,6 +231,7 @@ static void sd_card_write_thread(void *arg1, void *arg2, void *arg3) {
        * session can open normally; verify aborts itself if that happens. */
       sd_session_verify(closed_name);
 #endif
+      sd_fs_unlock();
     }
   }
 }
@@ -245,10 +248,12 @@ int sd_card_session_start(void) {
     return -ENODEV;
   }
 
+  sd_fs_lock();
   fs_file_t_init(&session_file);
   int ret = fs_open(&session_file, session_file_name, FS_O_CREATE | FS_O_WRITE);
   if (ret) {
     LOG_ERR("Failed to open session file %s: %d", session_file_name, ret);
+    sd_fs_unlock();
     return ret;
   }
   session_file_open = true;
@@ -262,6 +267,7 @@ int sd_card_session_start(void) {
   if (ret < 0) {
     LOG_ERR("Failed to write session header: %d", ret);
   }
+  sd_fs_unlock();
 
   LOG_INF("SD session opened: %s", session_file_name);
   return 0;

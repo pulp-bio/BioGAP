@@ -242,6 +242,15 @@ if(CONFIG_NRF_SD)
     endif()
 endif()
 
+# SD card file access over USB. Its port driver is left out when the USB
+# stream (feat/USB-stream) owns the CDC-ACM port.
+if(CONFIG_BIOGAP_USB_FILES)
+    target_sources(app PRIVATE usb/usb_files.c)
+    if(NOT CONFIG_BIOGAP_USB_STREAM)
+        target_sources(app PRIVATE usb/usb_files_port.c)
+    endif()
+endif()
+
 # Sense-Trigger (external sync I/O, e.g. OptiTrack eSync2): TRIGGER output +
 # timestamped SENSE input, pins from the SENSEI_Sense_Trigger shield.
 if(CONFIG_SENSOR_SENSE_TRIGGER)

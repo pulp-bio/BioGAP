@@ -14,7 +14,7 @@ The nRF5340 is a dual-core processor:
 On boot, the firmware initializes hardware in this order:
 
 1. **Power** — Configure PMIC (MAX77654) power rails and enable battery charging
-2. **Console** — Enable USB CDC ACM serial console
+2. **USB** — Enable the USB CDC ACM port: [SD card files](ble_protocol.md#sd-card-files-over-usb), or the serial console without `CONFIG_BIOGAP_USB_FILES`
 3. **AFE** — Configure ADS1298 SPI bus and Data Ready (DRDY) interrupt
 4. **GAP9** — Power on the GAP9 co-processor
 5. **BLE** — Start the BLE stack

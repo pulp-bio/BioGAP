@@ -77,6 +77,21 @@ extern struct fs_file_t session_file;
  * is closed, so it's always ready for the next sd_card_session_start(). */
 extern char session_file_name[PATH_MAX_LEN + 1];
 
+/* Lock around every FatFs use outside the running recording: mounting, opening
+ * and closing a session, and the USB file access (usb/usb_files.c). FatFs is
+ * not thread-safe in this build (one shared name buffer). The recording's
+ * writes need no lock: the file access leaves the card alone while a session
+ * is open, which it checks with the lock held. Without CONFIG_BIOGAP_USB_FILES
+ * there is only one user, and the lock compiles to nothing. */
+#if defined(CONFIG_BIOGAP_USB_FILES)
+extern struct k_mutex sd_fs_mutex;
+static inline void sd_fs_lock(void) { k_mutex_lock(&sd_fs_mutex, K_FOREVER); }
+static inline void sd_fs_unlock(void) { k_mutex_unlock(&sd_fs_mutex); }
+#else
+static inline void sd_fs_lock(void) {}
+static inline void sd_fs_unlock(void) {}
+#endif
+
 /**
  * @brief List files in a directory on the SD card (logs each entry).
  * Called once from sd_card_init() after a successful mount, as a basic
