@@ -246,6 +246,8 @@ void ads_stop() {
   ads1298_write_spi(1, ADS1298_B);
   while (spi_xfer_done == false)
     ;
+
+  ads_report_missed();
 }
 
 /**
@@ -265,6 +267,8 @@ void ads_stop() {
  * @note DRDY interrupts will begin firing once conversion starts
  */
 void ads_start() {
+  ads_data_reset();
+
   pr_word[0] = _START;
   pr_word[1] = _RDATAC;
   spi_xfer_done = false;

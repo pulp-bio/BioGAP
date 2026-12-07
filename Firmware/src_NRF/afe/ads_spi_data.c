@@ -44,6 +44,8 @@
 #include "afe/ads_spi_data.h"
 #include "ble/ble_appl.h"
 #include "ads_spi_comm.h"
+#include "afe/ads_spi_hw.h"
+#include "spi/spi_a.h"
 #include "core/command_dispatcher.h"
 #if defined(CONFIG_WI_FI)
 #include "wifi_sd_shield/wifi_sd_shield_appl.h"
@@ -177,6 +179,38 @@ bool ads_a_served = true;
 bool ads_b_served = true;
 
 /**
+ * @brief Given by the DRDY ISRs once both devices have new data
+ *
+ * process_ads_data() blocks on it, so a sample pair is read as soon as it is
+ * ready instead of on the next kernel tick of a polling sleep.
+ */
+static K_SEM_DEFINE(ads_drdy_sem, 0, 1);
+
+/** @brief Longest process_ads_data() blocks without a DRDY pair, so the
+ *  streaming threads still see a stop request when the devices are idle. */
+#define ADS_DRDY_WAIT_MS 10
+
+/**
+ * @brief Conversions lost this session, per device
+ *
+ * A DRDY that arrives while the previous one is still unread overwrites a
+ * conversion the packet counter cannot show (samples, not packets, go
+ * missing). Counted in the DRDY ISRs while reading, reported at most once a
+ * second while it grows and once per session by ads_report_missed().
+ */
+static atomic_t ads_a_missed = ATOMIC_INIT(0);
+static atomic_t ads_b_missed = ATOMIC_INIT(0);
+static uint32_t ads_missed_reported;
+static uint32_t ads_missed_report_ms;
+
+/** @brief Minimum interval between overrun warnings while streaming (ms) */
+#define ADS_MISSED_LOG_INTERVAL_MS 1000
+
+/** @brief A 27-byte read takes ~42 us at 8 MHz; one that has not completed
+ *  after this long is treated as stuck rather than waited on forever. */
+#define ADS_XFER_TIMEOUT_US 1000
+
+/**
  * @brief BLE packet ready flag
  *
  * Indicates previous packet has not been transmitted yet. If true when
@@ -273,17 +307,43 @@ void ads_spim_handler_done(void) {
 }
 
 /**
+ * @brief Start the next session on an empty packet
+ *
+ * A session that stops mid-packet leaves the per-device sample counters
+ * (and the serviced/ready flags) where they were, so the next session's
+ * first packet would carry the old session's timestamp and samples. A DRDY
+ * semaphore token left from the old session is dropped too.
+ * Call before the devices start converting.
+ */
+void ads_data_reset(void) {
+  ads_a_counter = 0;
+  ads_b_counter = 0;
+  exg_packet_timestamp = 0;
+  ads_a_data_ready = false;
+  ads_b_data_ready = false;
+  ads_a_served = true;
+  ads_b_served = true;
+  k_sem_reset(&ads_drdy_sem);
+}
+
+/**
  * @brief DRDY interrupt callback for ADS1298_A
  *
  * Signals that new data is available and increments debug counter.
  */
 void ads_drdy_callback_a(void) {
+  if (ads_a_data_ready && ads_get_function() == ADS_READ) {
+    atomic_inc(&ads_a_missed);
+  }
   /* Signal that new data is available */
   ads_a_data_ready = true;
   ads_a_drdy_cycles = k_cycle_get_32();
   /* Increment debug counter for timing analysis */
   counter_extra = counter_extra + 1;
   // LOG_DBG("ADS A DRDY interrupt");
+  if (ads_b_data_ready) {
+    k_sem_give(&ads_drdy_sem);
+  }
 }
 
 /**
@@ -292,20 +352,97 @@ void ads_drdy_callback_a(void) {
  * Signals that new data is available on ADS1298_B.
  */
 void ads_drdy_callback_b(void) {
+  if (ads_b_data_ready && ads_get_function() == ADS_READ) {
+    atomic_inc(&ads_b_missed);
+  }
   ads_b_data_ready = true;
   ads_b_drdy_cycles = k_cycle_get_32();
   // LOG_INF("ADS B DRDY interrupt");
+  if (ads_a_data_ready) {
+    k_sem_give(&ads_drdy_sem);
+  }
+}
+
+/**
+ * @brief Log and clear the session's count of missed conversions
+ */
+void ads_report_missed(void) {
+  LOG_INF("ADS session: %u (A) / %u (B) conversion(s) missed", (uint32_t)atomic_set(&ads_a_missed, 0),
+          (uint32_t)atomic_set(&ads_b_missed, 0));
+  ads_missed_reported = 0;
+}
+
+/** @brief Warn, at most once per ADS_MISSED_LOG_INTERVAL_MS, while conversions are being lost. */
+static void ads_warn_missed(void) {
+  uint32_t a = (uint32_t)atomic_get(&ads_a_missed);
+  uint32_t b = (uint32_t)atomic_get(&ads_b_missed);
+  uint32_t now_ms = k_uptime_get_32();
+
+  if (a + b != ads_missed_reported && (now_ms - ads_missed_report_ms) >= ADS_MISSED_LOG_INTERVAL_MS) {
+    LOG_WRN("ADS overrun: %u (A) / %u (B) conversion(s) missed this session", a, b);
+    ads_missed_reported = a + b;
+    ads_missed_report_ms = now_ms;
+  }
+}
+
+/**
+ * @brief Read one device's sample and wait (bounded) for the SPIM completion
+ *
+ * @return false if the transfer could not be started or did not complete
+ */
+static bool ads_read_device(ads_device_id_t ads_id) {
+  spi_xfer_done = false;
+  ads_to_read = ads_id;
+  if (ads1298_read_samples(ads_rx_buf, 27, ads_id) != 0) {
+    return false;
+  }
+  uint32_t start = k_cycle_get_32();
+  while (spi_xfer_done == false) {
+    if (k_cyc_to_us_floor32(k_cycle_get_32() - start) > ADS_XFER_TIMEOUT_US) {
+      /* The thread may have been pre-empted past the deadline after the
+       * transfer completed; only a transfer still pending is a failure. */
+      return spi_xfer_done;
+    }
+  }
+  return true;
+}
+
+/**
+ * @brief Stop acquisition after a read that did not complete
+ *
+ * The streaming thread may run at meta-IRQ priority, so it must never spin on
+ * a transfer that will not finish. Frees SPI_A for its other users; the next
+ * start drops the partial packet (ads_data_reset()).
+ */
+static void ads_read_failed(ads_device_id_t ads_id) {
+  LOG_ERR("ADS1298 %c read did not complete, stopping acquisition", ads_id == ADS1298_A ? 'A' : 'B');
+  ads_set_function(ADS_STOP);
+
+  k_mutex_lock(&spi_a_mutex, K_FOREVER);
+  if (spi_a_current_owner() == SPI_A_OWNER_ADS) {
+    /* An aborted transfer gets no completion event, which is where CS is released. */
+    nrfx_spim_abort(&spi_a_inst);
+    gpio_pin_set_dt(&gpio_dt_ads1298_a_cs, 0);
+    gpio_pin_set_dt(&gpio_dt_ads1298_b_cs, 0);
+    spi_a_begin_transfer(SPI_A_OWNER_NONE, NULL);
+  }
+  k_mutex_unlock(&spi_a_mutex);
+
+  ads_a_and_b_done = true;
 }
 
 /**
  * @brief Process ADS1298 data once both DRDYs have fired
  *
- * Main data acquisition handler called from application main loop.
+ * Main data acquisition handler called from the EMG/EEG streaming loops.
+ * Blocks until both DRDYs have fired (or ADS_DRDY_WAIT_MS passes).
  * ADS1298_A and ADS1298_B each have their own independent DRDY interrupt,
  * but both are held until the other has also signaled ready -- neither
  * device's SPI interface is touched until both are confirmed ready.
  */
 void process_ads_data(void) {
+  k_sem_take(&ads_drdy_sem, K_MSEC(ADS_DRDY_WAIT_MS));
+
   /* Wait until BOTH devices have signaled their own DRDY before touching
    * either one's SPI interface -- unlike servicing each independently the
    * moment its own flag sets, this guarantees we never assert CS/clock a
@@ -324,11 +461,15 @@ void process_ads_data(void) {
         ads_a_and_b_done = false;
 
         ads_a_served = false;
-        spi_xfer_done = false;
-        ads_to_read = ADS1298_A;
-        ads1298_read_samples(ads_rx_buf, 27, ADS1298_A);
-        while (spi_xfer_done == false)
-          ;
+        if (!ads_read_device(ADS1298_A)) {
+          ads_read_failed(ADS1298_A);
+          return;
+        }
+        /* The next DRDY arrived before this read finished: this sample may
+         * already belong to the next conversion. */
+        if (ads_a_data_ready) {
+          atomic_inc(&ads_a_missed);
+        }
 
         // Must be set before kicking off B, not after its busy-wait below:
         // B's completion ISR (spi_a.c) reads this flag to decide whether to
@@ -336,13 +477,15 @@ void process_ads_data(void) {
         ads_a_and_b_done = true;
 
         ads_b_served = false;
-        spi_xfer_done = false;
-        ads_to_read = ADS1298_B;
-        ads1298_read_samples(ads_rx_buf, 27, ADS1298_B);
-        while (spi_xfer_done == false)
-          ;
+        if (!ads_read_device(ADS1298_B)) {
+          ads_read_failed(ADS1298_B);
+          return;
+        }
+        if (ads_b_data_ready) {
+          atomic_inc(&ads_b_missed);
+        }
       }
     }
   }
-  k_sleep(K_USEC(1));
+  ads_warn_missed();
 }

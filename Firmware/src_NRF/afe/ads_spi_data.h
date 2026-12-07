@@ -144,4 +144,18 @@ void ads_drdy_callback_b(void);
  */
 void process_ads_data(void);
 
+/**
+ * @brief Drop any partial packet left by the previous session
+ *
+ * Called by ads_start() before the devices start converting.
+ */
+void ads_data_reset(void);
+
+/**
+ * @brief Log and clear the session's count of missed conversions
+ *
+ * Called by ads_stop() at the end of every streaming session.
+ */
+void ads_report_missed(void);
+
 #endif // ADS_SPI_DATA_H
