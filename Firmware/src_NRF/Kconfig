@@ -56,6 +56,18 @@ config SENSOR_EMG
 	  (START_EMG_STREAMING), and simultaneous EEG+EMG streaming is
 	  rejected at runtime (shared ADS1298 pair and VA1 rail).
 
+config EMG_READ_METAIRQ_ALL_RATES
+	bool "EMG: read at a meta-IRQ priority at 500 SPS and 1 kSPS too"
+	depends on SENSOR_EMG
+	default y
+	help
+	  The EMG read loop runs at a meta-IRQ priority at 2 kSPS. With this
+	  option it does so at 500 SPS and 1 kSPS as well, so the read no longer
+	  waits behind the WULPUS SPI thread and cooperative work, which loses
+	  conversions while WULPUS streams. Caveat: WULPUS stops streaming
+	  (until a power cycle) at 400 fps with this option. Disable it to get
+	  the previous behaviour (EMG_THREAD_PRIORITY below 2 kSPS).
+
 config SENSOR_EEG
 	bool "EEG sensor"
 	default n
