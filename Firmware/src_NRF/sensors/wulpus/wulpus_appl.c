@@ -61,6 +61,10 @@
 #include "core/ble_preview.h"
 
 #include <nrfx_spim.h>
+#if defined(CONFIG_WULPUS_HW_TRIGGERED_READ)
+#include <nrfx_gpiote.h>
+#include <helpers/nrfx_gppi.h>
+#endif
 #include <zephyr/device.h>
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/gpio.h>
@@ -158,8 +162,8 @@ BUILD_ASSERT(sizeof(wulpus_xfer_buf_t) == WULPUS_BYTES_PER_XFER);
  *============================================================================*/
 static wulpus_xfer_buf_t m_rx_buf[WULPUS_NUMBER_OF_XFERS * WULPUS_MAX_FRAMES];
 
-/** @brief Per-frame acquisition timestamp (µs), captured in the SPI thread when
- *  the frame is received, so the ring-buffer queueing delay does not skew it. */
+/** @brief Per-frame acquisition timestamp (µs), captured when the frame's read
+ *  starts, so the ring-buffer queueing delay does not skew it. */
 static uint32_t m_frame_ts[WULPUS_MAX_FRAMES];
 
 /** @brief SPI TX buffer – holds the MSP430 configuration, sent at the start of each frame transfer */
@@ -167,11 +171,12 @@ static uint8_t m_tx_buf[WULPUS_BYTES_PER_XFER];
 
 /*==============================================================================
  * Ring buffer indices
- *   buffer_counter  – next write slot  (written only by the SPI thread)
+ *   buffer_counter  – next write slot  (written only by the SPI thread, or the
+ *                     SPIM interrupt with CONFIG_WULPUS_HW_TRIGGERED_READ)
  *   current_buffer  – next read slot   (written only by the BLE/ESP thread)
  *
  * A new config/restart must not move these from the command thread: it can
- * preempt either thread mid-frame. It bumps ring_gen instead; the SPI thread
+ * preempt either thread mid-frame. It bumps ring_gen instead; the read side
  * tags each frame with the generation current when its read starts, and the
  * reader drops frames of an older generation.
  *============================================================================*/
@@ -216,7 +221,7 @@ static bool wulpus_reader_take_frame(void)
  *============================================================================*/
 static volatile bool msp_conf_received = false;
 static volatile bool wulpus_active     = false;
-/** Set by the SPI thread while it reads a frame. */
+/** Set while a frame is being read. */
 static volatile bool spi_frame_in_progress = false;
 /** Host streaming session open: set by START, cleared by STOP. */
 static volatile bool wulpus_session_open = false;
@@ -240,13 +245,15 @@ static nrfx_spim_t wulpus_spim = NRFX_SPIM_INSTANCE(WULPUS_SPIM_INST_IDX);
  * Synchronization
  *============================================================================*/
 
+#if !defined(CONFIG_WULPUS_HW_TRIGGERED_READ)
 /** @brief Given by SPIM event handler when a transfer completes */
 K_SEM_DEFINE(wulpus_spim_done, 0, 1);
 
 /** @brief Given by GPIO ISR when HOST_DATA_RDY rises */
 K_SEM_DEFINE(wulpus_data_rdy_sem, 0, 1);
+#endif
 
-/** @brief Given by SPI thread when a frame is ready to forward over BLE */
+/** @brief Given by the read side when a frame is ready to forward over BLE */
 K_SEM_DEFINE(wulpus_ble_ready_sem, 0, WULPUS_MAX_FRAMES);
 
 /*==============================================================================
@@ -260,15 +267,135 @@ static const struct gpio_dt_spec host_link_rdy =
 
 static struct gpio_callback data_rdy_cb_data;
 
+#if defined(CONFIG_WULPUS_HW_TRIGGERED_READ)
+/*==============================================================================
+ * Hardware-triggered frame read
+ *
+ * DPPI channel "start": HOST_DATA_RDY rising (GPIOTE IN event, the channel
+ * the GPIO driver allocated for the edge interrupt) -> CS low (GPIOTE task)
+ * and SPIM START. DPPI channel "end": SPIM END -> CS high. The SPIM stays
+ * enabled and armed with the next ring-buffer slot, so the read starts at the
+ * edge without waiting for software. The END interrupt only moves the RX
+ * pointer on (double-buffered, latched at START): if it runs late, a frame
+ * may be overwritten, but every read still runs to its end and releases the
+ * MSP430.
+ *============================================================================*/
+static const nrfx_gpiote_t wulpus_gpiote = NRFX_GPIOTE_INSTANCE(0);
+#define WULPUS_PIN_DATA_RDY \
+    NRF_GPIO_PIN_MAP(DT_PROP(DT_GPIO_CTLR(WULPUS_DATA_RDY_NODE, gpios), port), \
+                     DT_GPIO_PIN(WULPUS_DATA_RDY_NODE, gpios))
+/* SPI transfer time of one frame at 8 MHz, for a frame whose edge the GPIO
+ * callback has not seen yet when its read ends. */
+#define WULPUS_FRAME_READ_US WULPUS_FRAME_BYTES /* 1 us per byte at 8 MHz */
+static uint8_t wulpus_ppi_start;
+static uint8_t wulpus_ppi_end;
+static bool wulpus_hw_read_ready;
+/* Acquisition time and generation of the frame being read, taken at the
+ * HOST_DATA_RDY edge and stored with the frame when its read ends. */
+static volatile uint32_t wulpus_rdy_ts;
+static volatile uint32_t wulpus_rdy_gen;
+static volatile bool wulpus_rdy_fresh;
+
+static void wulpus_note_rdy(void)
+{
+    unsigned int key = irq_lock();
+    wulpus_rdy_ts = k_cyc_to_us_floor32(k_cycle_get_32());
+    wulpus_rdy_gen = ring_gen;
+    wulpus_rdy_fresh = true;
+    spi_frame_in_progress = true;
+    irq_unlock(key);
+}
+
+/* Queue the read of the next frame into slot buffer_counter; it starts on
+ * the next HOST_DATA_RDY edge. */
+static void wulpus_arm_read(void)
+{
+    nrfx_spim_xfer_desc_t xfer = NRFX_SPIM_XFER_TRX(
+        m_tx_buf,
+        WULPUS_BYTES_PER_XFER,
+        m_rx_buf[buffer_counter * WULPUS_NUMBER_OF_XFERS].buffer,
+        WULPUS_FRAME_BYTES
+    );
+    /* REPEATED: the driver does not abort and disable the SPIM after END. */
+    nrfx_err_t err = nrfx_spim_xfer(&wulpus_spim, &xfer,
+                                    NRFX_SPIM_FLAG_HOLD_XFER | NRFX_SPIM_FLAG_REPEATED_XFER);
+    if (err != NRFX_SUCCESS) {
+        LOG_ERR("SPIM arm failed: 0x%x", err);
+    }
+}
+
+static int wulpus_hw_read_init(void)
+{
+    uint8_t cs_ch;
+    nrfx_err_t err = nrfx_gpiote_channel_alloc(&wulpus_gpiote, &cs_ch);
+    if (err != NRFX_SUCCESS) {
+        LOG_ERR("GPIOTE channel alloc failed: 0x%x", err);
+        return -ENODEV;
+    }
+    nrf_gpio_pin_set(WULPUS_PIN_CS); /* no CS glitch when it becomes an output */
+    const nrfx_gpiote_output_config_t out_cfg = NRFX_GPIOTE_DEFAULT_OUTPUT_CONFIG;
+    const nrfx_gpiote_task_config_t task_cfg = {
+        .task_ch  = cs_ch,
+        .polarity = NRF_GPIOTE_POLARITY_TOGGLE,
+        .init_val = NRF_GPIOTE_INITIAL_VALUE_HIGH,
+    };
+    err = nrfx_gpiote_output_configure(&wulpus_gpiote, WULPUS_PIN_CS, &out_cfg, &task_cfg);
+    if (err != NRFX_SUCCESS) {
+        LOG_ERR("CS GPIOTE task configure failed: 0x%x", err);
+        return -ENODEV;
+    }
+    nrfx_gpiote_out_task_enable(&wulpus_gpiote, WULPUS_PIN_CS);
+
+    if (nrfx_gppi_channel_alloc(&wulpus_ppi_start) != NRFX_SUCCESS ||
+        nrfx_gppi_channel_alloc(&wulpus_ppi_end) != NRFX_SUCCESS) {
+        LOG_ERR("DPPI channel alloc failed");
+        return -ENODEV;
+    }
+    nrfx_gppi_channel_endpoints_setup(wulpus_ppi_start,
+        nrfx_gpiote_in_event_address_get(&wulpus_gpiote, WULPUS_PIN_DATA_RDY),
+        nrfx_spim_start_task_address_get(&wulpus_spim));
+    nrfx_gppi_fork_endpoint_setup(wulpus_ppi_start,
+        nrfx_gpiote_clr_task_address_get(&wulpus_gpiote, WULPUS_PIN_CS));
+    nrfx_gppi_channel_endpoints_setup(wulpus_ppi_end,
+        nrfx_spim_end_event_address_get(&wulpus_spim),
+        nrfx_gpiote_set_task_address_get(&wulpus_gpiote, WULPUS_PIN_CS));
+
+    wulpus_arm_read();
+    wulpus_hw_read_ready = true;
+    return 0;
+}
+#endif /* CONFIG_WULPUS_HW_TRIGGERED_READ */
+
 /*==============================================================================
  * SPIM event handler
  * Called from interrupt context when a SPI transfer finishes.
  *============================================================================*/
 static void spim_event_handler(nrfx_spim_evt_t const *p_event, void *p_context)
 {
-    if (p_event->type == NRFX_SPIM_EVENT_DONE) {
-        k_sem_give(&wulpus_spim_done);
+    if (p_event->type != NRFX_SPIM_EVENT_DONE) {
+        return;
     }
+#if defined(CONFIG_WULPUS_HW_TRIGGERED_READ)
+    if (wulpus_rdy_fresh) {
+        m_frame_ts[buffer_counter] = wulpus_rdy_ts;
+        m_frame_gen[buffer_counter] = wulpus_rdy_gen;
+    } else {
+        m_frame_ts[buffer_counter] = k_cyc_to_us_floor32(k_cycle_get_32()) - WULPUS_FRAME_READ_US;
+        m_frame_gen[buffer_counter] = ring_gen;
+    }
+    wulpus_rdy_fresh = false;
+    spi_frame_in_progress = false;
+
+    int next = (buffer_counter + 1) % WULPUS_MAX_FRAMES;
+    if (next == current_buffer) {
+        LOG_WRN("WULPUS ring buffer overflow");
+    }
+    buffer_counter = next;
+    wulpus_arm_read();
+    k_sem_give(&wulpus_ble_ready_sem);
+#else
+    k_sem_give(&wulpus_spim_done);
+#endif
 }
 
 /*==============================================================================
@@ -284,9 +411,16 @@ static void data_rdy_gpio_cb(const struct device *dev,
     ARG_UNUSED(pins);
 
     if (wulpus_active) {
+#if defined(CONFIG_WULPUS_HW_TRIGGERED_READ)
+        /* The read itself has already started in hardware. */
+        wulpus_note_rdy();
+#else
         k_sem_give(&wulpus_data_rdy_sem);
+#endif
     }
 }
+
+#if !defined(CONFIG_WULPUS_HW_TRIGGERED_READ)
 
 /*==============================================================================
  * SPI acquisition thread
@@ -348,6 +482,7 @@ static void wulpus_spi_thread(void *a, void *b, void *c)
 K_THREAD_DEFINE(wulpus_spi_tid, WULPUS_SPI_STACK_SIZE,
                 wulpus_spi_thread, NULL, NULL, NULL,
                 WULPUS_SPI_PRIORITY, 0, 0);
+#endif /* !CONFIG_WULPUS_HW_TRIGGERED_READ */
 
 /*==============================================================================
  * BLE forwarding thread
@@ -461,7 +596,7 @@ static void wulpus_forward_thread(void *a, void *b, void *c)
             /* Per-frame metadata shared by both packet formats: counter (u16 LE)
              * + microsecond timestamp (u32 LE), captured once per frame so both
              * formats report the same frame number and timestamp. The timestamp
-             * was captured at frame acquisition (SPI thread). */
+             * was captured at frame acquisition (read side). */
             uint16_t frame_no = (uint16_t)wulpus_frame_counter;
             uint32_t ts_us = m_frame_ts[current_buffer];
             wulpus_frame_counter++;
@@ -611,7 +746,8 @@ void wulpus_init(void)
 #endif
 
     nrfx_spim_config_t config = NRFX_SPIM_DEFAULT_CONFIG(
-        WULPUS_PIN_SCK, WULPUS_PIN_MOSI, WULPUS_PIN_MISO, WULPUS_PIN_CS);
+        WULPUS_PIN_SCK, WULPUS_PIN_MOSI, WULPUS_PIN_MISO,
+        IS_ENABLED(CONFIG_WULPUS_HW_TRIGGERED_READ) ? NRF_SPIM_PIN_NOT_CONNECTED : WULPUS_PIN_CS);
 
     config.frequency    = NRFX_MHZ_TO_HZ(8);
     config.mode         = NRF_SPIM_MODE_1;        /* CPOL=0, CPHA=1 */
@@ -623,6 +759,11 @@ void wulpus_init(void)
         LOG_ERR("nrfx_spim_init failed: 0x%x", err);
         return;
     }
+#if defined(CONFIG_WULPUS_HW_TRIGGERED_READ)
+    if (wulpus_hw_read_init() != 0) {
+        return;
+    }
+#endif
 
     LOG_INF("WULPUS initialized – HOST_LINK_RDY LOW, waiting for MSP430 config");
 
@@ -700,6 +841,11 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len)
                             gpio_pin_get_dt(&host_data_rdy) > 0;
 
     msp_conf_received = true;
+#if defined(CONFIG_WULPUS_HW_TRIGGERED_READ)
+    if (!wulpus_active && wulpus_hw_read_ready) {
+        nrfx_gppi_channels_enable(BIT(wulpus_ppi_start) | BIT(wulpus_ppi_end));
+    }
+#endif
     wulpus_active     = true;
 
     /* Assert HOST_LINK_RDY → MSP430 will start sending US frames */
@@ -710,7 +856,16 @@ void wulpus_set_msp_config(const uint8_t *config, uint16_t len)
 
     if (data_rdy_pending) {
         LOG_INF("WULPUS: HOST_DATA_RDY already high – reading pending frame");
+#if defined(CONFIG_WULPUS_HW_TRIGGERED_READ)
+        /* No edge will come: start the armed read as the edge would. */
+        if (wulpus_hw_read_ready) {
+            wulpus_note_rdy();
+            nrfx_gpiote_clr_task_trigger(&wulpus_gpiote, WULPUS_PIN_CS);
+            nrf_spim_task_trigger(wulpus_spim.p_reg, NRF_SPIM_TASK_START);
+        }
+#else
         k_sem_give(&wulpus_data_rdy_sem);
+#endif
     }
 }
 

@@ -98,6 +98,17 @@ config SENSOR_WULPUS
 	  Protocol: 4 × 201-byte SPI transfers per US frame, forwarded as
 	  four BLE NUS notifications (202 + 201 + 201 + 201 bytes).
 
+config WULPUS_HW_TRIGGERED_READ
+	bool "WULPUS: start each frame read in hardware (DPPI)"
+	depends on SENSOR_WULPUS && NRFX_GPIOTE && NRFX_DPPI
+	help
+	  The HOST_DATA_RDY edge starts the SPI transfer of a US frame and
+	  drives CS through DPPI and GPIOTE, and the transfer's END event
+	  releases CS; the SPIM interrupt only queues the next ring-buffer
+	  slot. The MSP430 waits, with no timeout, until its frame has been
+	  read; this way the read no longer waits for a thread to run. Uses
+	  one more GPIOTE channel (CS) and two DPPI channels.
+
 config SENSOR_PPG_NEW
 	bool "Multi-sensor MAXM86161 PPG via TCA9548A I2C MUX"
 	default n
