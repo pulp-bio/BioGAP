@@ -34,13 +34,15 @@
  *
  * Protocol summary:
  *   - MSP430 signals a new US frame by asserting HOST_DATA_RDY (rising edge).
- *   - nRF5340 performs 4 × 201-byte full-duplex SPI transfers over SPI_B.
+ *   - nRF5340 reads the frame (4 × 201 bytes) in one 804-byte SPI transfer
+ *     over SPI_B.
  *   - The received frame (4 × 201 bytes) is forwarded via BLE NUS as four
  *     211-byte notifications, each = 7-byte header/counter/timestamp prefix
  *     + one 201-byte SPI chunk + 3 reserved bytes (see WULPUS_META_* and the
  *     BLE forwarding thread).
  *   - Ring buffer holds up to WULPUS_MAX_FRAMES complete US frames.
- *   - The same TX buffer (MSP430 configuration) is used for all 4 SPI TXs.
+ *   - The MSP430 configuration (TX buffer) goes out in the first 201 bytes;
+ *     the rest of the transfer clocks out the SPIM over-read byte (0xFF).
  *
  * SPI_B pin assignment on BioGAP:
  *   SCK  = P1.07   MOSI = P0.30   MISO = P0.29   CS = P1.08
@@ -71,7 +73,7 @@ LOG_MODULE_REGISTER(wulpus, LOG_LEVEL_INF);
  * Protocol constants – must stay in sync with old nRF52 firmware
  *============================================================================*/
 
-/** @brief Bytes per SPI transfer (TX and RX) */
+/** @brief Bytes per frame chunk: one ring-buffer slot and one BLE packet's payload */
 #define WULPUS_BYTES_PER_XFER   201
 
 /** @brief BLE packet headers for the four transfer chunks of one US frame */
@@ -83,7 +85,7 @@ LOG_MODULE_REGISTER(wulpus, LOG_LEVEL_INF);
 /** @brief First byte of a restart package: ends the MSP430's acquisition loop */
 #define WULPUS_START_BYTE_RESTART 251
 
-/** @brief SPI transfers per US frame */
+/** @brief Chunks (ring-buffer slots, BLE packets) per US frame */
 #define WULPUS_NUMBER_OF_XFERS  4
 
 /** @brief Maximum number of buffered US frames */
@@ -139,6 +141,12 @@ typedef struct {
     uint8_t buffer[WULPUS_BYTES_PER_XFER];
 } wulpus_xfer_buf_t;
 
+/* A frame is read into its 4 consecutive slots in one transfer. */
+BUILD_ASSERT(sizeof(wulpus_xfer_buf_t) == WULPUS_BYTES_PER_XFER);
+
+/** @brief Bytes per US frame: the MSP430 sends it as one DMA of this size */
+#define WULPUS_FRAME_BYTES (WULPUS_NUMBER_OF_XFERS * WULPUS_BYTES_PER_XFER)
+
 /*==============================================================================
  * Ring buffer
  *
@@ -154,7 +162,7 @@ static wulpus_xfer_buf_t m_rx_buf[WULPUS_NUMBER_OF_XFERS * WULPUS_MAX_FRAMES];
  *  the frame is received, so the ring-buffer queueing delay does not skew it. */
 static uint32_t m_frame_ts[WULPUS_MAX_FRAMES];
 
-/** @brief SPI TX buffer – holds MSP430 configuration, repeated for all 4 TXs */
+/** @brief SPI TX buffer – holds the MSP430 configuration, sent at the start of each frame transfer */
 static uint8_t m_tx_buf[WULPUS_BYTES_PER_XFER];
 
 /*==============================================================================
@@ -208,7 +216,7 @@ static bool wulpus_reader_take_frame(void)
  *============================================================================*/
 static volatile bool msp_conf_received = false;
 static volatile bool wulpus_active     = false;
-/** Set by the SPI thread while it reads the 4 transfers of a frame. */
+/** Set by the SPI thread while it reads a frame. */
 static volatile bool spi_frame_in_progress = false;
 /** Host streaming session open: set by START, cleared by STOP. */
 static volatile bool wulpus_session_open = false;
@@ -283,8 +291,8 @@ static void data_rdy_gpio_cb(const struct device *dev,
 /*==============================================================================
  * SPI acquisition thread
  *
- * Waits for HOST_DATA_RDY, then performs 4 consecutive 201-byte SPI
- * transfers.  Each transfer fills the next slot of the ring buffer.
+ * Waits for HOST_DATA_RDY, then reads the frame in one 804-byte SPI
+ * transfer into the next 4 slots of the ring buffer.
  * On completion the BLE forwarding thread is signalled.
  *============================================================================*/
 #define WULPUS_SPI_STACK_SIZE  2048
@@ -306,35 +314,23 @@ static void wulpus_spi_thread(void *a, void *b, void *c)
         m_frame_ts[buffer_counter] = k_cyc_to_us_floor32(k_cycle_get_32());
         m_frame_gen[buffer_counter] = ring_gen;
 
-        for (int i = 0; i < WULPUS_NUMBER_OF_XFERS; i++) {
-            nrfx_spim_xfer_desc_t xfer = NRFX_SPIM_XFER_TRX(
-                m_tx_buf,
-                WULPUS_BYTES_PER_XFER,
-                m_rx_buf[buffer_counter * WULPUS_NUMBER_OF_XFERS + i].buffer,
-                WULPUS_BYTES_PER_XFER
-            );
+        /* The MSP430 sends the frame as one 804-byte DMA and holds
+         * HOST_DATA_RDY until all of it has been clocked out, with no
+         * timeout. Read in four parts, that DMA waited on this thread between
+         * them; at 400 fps the stream was observed to stop until a power
+         * cycle. One transfer keeps the readout short. */
+        nrfx_spim_xfer_desc_t xfer = NRFX_SPIM_XFER_TRX(
+            m_tx_buf,
+            WULPUS_BYTES_PER_XFER,
+            m_rx_buf[buffer_counter * WULPUS_NUMBER_OF_XFERS].buffer,
+            WULPUS_FRAME_BYTES
+        );
 
-            // to debug
-            uint8_t rx_data[WULPUS_BYTES_PER_XFER];
-            memcpy(rx_data, m_rx_buf[buffer_counter * WULPUS_NUMBER_OF_XFERS + i].buffer, WULPUS_BYTES_PER_XFER);
-            if(i==0){
-                uint16_t acq_nrf_msp = rx_data[2] | (rx_data[3] << 8);
-                uint8_t tx_id = rx_data[1];
-                uint8_t sox_max = rx_data[0];
-                //LOG_INF("WULPUS SPI frame %d, xfer %d, sof mask:%02X, tx_id: %d, acq_nrf_msp: %d", 
-                //    buffer_counter, i, sox_max, tx_id, acq_nrf_msp);
-            }
-
-            nrfx_err_t err = nrfx_spim_xfer(&wulpus_spim, &xfer, 0);
-            if (err != NRFX_SUCCESS) {
-                LOG_ERR("SPIM xfer %d failed: 0x%x", i, err);
-                continue;
-            }
-
-            /* Block until the transfer-done callback fires */
-            if (k_sem_take(&wulpus_spim_done, K_MSEC(100)) != 0) {
-                LOG_ERR("SPIM xfer %d timeout", i);
-            }
+        nrfx_err_t err = nrfx_spim_xfer(&wulpus_spim, &xfer, 0);
+        if (err != NRFX_SUCCESS) {
+            LOG_ERR("SPIM xfer failed: 0x%x", err);
+        } else if (k_sem_take(&wulpus_spim_done, K_MSEC(100)) != 0) {
+            LOG_ERR("SPIM xfer timeout");
         }
         spi_frame_in_progress = false;
 
