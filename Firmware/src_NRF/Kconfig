@@ -352,6 +352,20 @@ config NRF_SD
 	  physically present at a time; firmware must never drive both
 	  shields' pin roles (P0.13-P0.16 overlap) at once.
 
+config SD_WRITE_BUFFER_SIZE
+	int "SD: bytes collected before each card write"
+	depends on NRF_SD
+	range 1536 65536
+	default 32768
+	help
+	  Session data is collected in a RAM buffer of this size and written
+	  with one fs_write() (whole sectors) once full; costs this much RAM.
+	  Must be a multiple of 512. At high data rates, larger writes reduced
+	  SD queue drops (the card's average write rate stays the same, but
+	  the queue overflowed less often); 8192 was the size before this
+	  option. The SD fill test writes one buffer per tick, so its results
+	  depend on this size.
+
 config SD_SESSION_VERIFY
 	bool "Debug: read back and verify each closed SD session file"
 	depends on NRF_SD

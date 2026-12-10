@@ -44,6 +44,9 @@
 
 LOG_MODULE_REGISTER(sd_card_appl, LOG_LEVEL_INF);
 
+BUILD_ASSERT(SD_WRITE_BUFFER_SIZE % SD_SECTOR_SIZE == 0, "SD writes must be whole sectors");
+/* A mid-stream flush keeps up to one sector minus a byte; the next packet must still fit. */
+BUILD_ASSERT(SD_WRITE_BUFFER_SIZE >= SD_PCKT_MAX_SIZE + SD_SECTOR_SIZE - 1, "SD write buffer too small");
 static uint8_t sd_buffer[SD_WRITE_BUFFER_SIZE];
 static size_t sd_buffer_pos;
 

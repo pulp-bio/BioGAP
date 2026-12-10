@@ -47,7 +47,7 @@
 #define SD_CARD_THREAD_SIZE 8192
 #define SD_CARD_THREAD_PRIORITY 5    // same priority as BLE send thread
 #define SD_PCKT_MAX_SIZE 850         // Maximum size of a packet (WULPUS is the largest)
-#define SD_WRITE_BUFFER_SIZE 8192    // Accumulation buffer flushed to fs_write() once full
+#define SD_WRITE_BUFFER_SIZE CONFIG_SD_WRITE_BUFFER_SIZE // Bytes per fs_write()
 
 /* SD card sector size (confirmed via disk_access_ioctl(DISK_IOCTL_GET_SECTOR_SIZE)
  * at mount time). Every fs_write() call must land on a whole number of
