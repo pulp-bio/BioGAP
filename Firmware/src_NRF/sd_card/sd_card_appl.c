@@ -38,6 +38,7 @@
 #include "sd_card_appl.h"
 #include "core/connectivity_commands.h"
 #include <string.h>
+#include <zephyr/sys/ring_buffer.h>
 #if defined(CONFIG_SD_SESSION_VERIFY)
 #include "sd_card/sd_session_verify.h"
 #endif
@@ -45,14 +46,22 @@
 LOG_MODULE_REGISTER(sd_card_appl, LOG_LEVEL_INF);
 
 BUILD_ASSERT(SD_WRITE_BUFFER_SIZE % SD_SECTOR_SIZE == 0, "SD writes must be whole sectors");
-/* A mid-stream flush keeps up to one sector minus a byte; the next packet must still fit. */
-BUILD_ASSERT(SD_WRITE_BUFFER_SIZE >= SD_PCKT_MAX_SIZE + SD_SECTOR_SIZE - 1, "SD write buffer too small");
+/* The SD fill test queues one write buffer's worth per tick in one burst. */
+BUILD_ASSERT(SD_SEND_QUEUE_BYTES >= SD_WRITE_BUFFER_SIZE, "SD queue smaller than one write");
 static uint8_t sd_buffer[SD_WRITE_BUFFER_SIZE];
 static size_t sd_buffer_pos;
 
 /* Hardcoded to the compile-time choice for now -- see sd_card_appl.h. */
 bool sd_shield_active = IS_ENABLED(CONFIG_NRF_SD);
-K_MSGQ_DEFINE(sd_send_msgq, sizeof(sd_packet_t), SD_SEND_QUEUE_SIZE, 4);
+/* Packets are queued as bytes: the session file is their plain
+ * concatenation, so no framing is needed, and small packets (EXG, IMU) take
+ * only their own size instead of a whole SD_PCKT_MAX_SIZE slot. Producers
+ * (ISRs and threads) serialize on sd_queue_lock. The write thread is the
+ * only reader and needs no lock: it only calls ring_buf_get(), which touches
+ * the get_* indices, never the put_* ones the producers change. */
+RING_BUF_DECLARE(sd_send_ring, SD_SEND_QUEUE_BYTES);
+static struct k_spinlock sd_queue_lock;
+K_SEM_DEFINE(sd_data_sem, 0, 1);
 
 /* Session-stop handshake with the write thread: sd_card_session_stop()
  * gives sd_flush_request_sem and waits (bounded) on sd_flush_done_sem, so
@@ -69,8 +78,8 @@ static int sd_active_stream_count = 0;
 
 /* Diagnostic: fs_write() latency and queue occupancy -- same rate-limited
  * cumulative-stats idiom used for the ESP-side SD write investigation
- * earlier this session. Watch queue_high_water here under real multi-sensor
- * load to size SD_SEND_QUEUE_SIZE for real instead of guessing. */
+ * earlier this session. queue_high_water is in bytes; watch it under real
+ * multi-sensor load to size SD_SEND_QUEUE_BYTES. */
 #define SD_STATS_LOG_EVERY_N 20
 static uint32_t sd_write_count = 0;
 static uint64_t sd_write_sum_us = 0;
@@ -98,23 +107,27 @@ void sd_card_queue_data(uint8_t *data, uint16_t size) {
 
   /* Copy now: data often points at a caller's stack-local buffer (e.g.
    * ads_spi_data.c calls this from the ADS SPI-completion ISR) that will be
-   * reused on the very next call -- queueing the pointer itself instead of
-   * a copy would hand the write thread a dangling/stale view of it. */
-  sd_packet_t packet;
-  packet.size = size;
-  memcpy(packet.data, data, size);
-
-  uint32_t used = k_msgq_num_used_get(&sd_send_msgq);
-  if (used > sd_queue_high_water) {
-    sd_queue_high_water = used;
-  }
-
-  int ret = k_msgq_put(&sd_send_msgq, &packet, K_NO_WAIT);
-  if (ret != 0) {
+   * reused on the very next call. A packet goes in whole or not at all. */
+  bool dropped = false;
+  k_spinlock_key_t key = k_spin_lock(&sd_queue_lock);
+  if (ring_buf_space_get(&sd_send_ring) < size) {
+    dropped = true;
     sd_queue_drop_count++;
+  } else {
+    ring_buf_put(&sd_send_ring, data, size);
+    uint32_t used = ring_buf_size_get(&sd_send_ring);
+    if (used > sd_queue_high_water) {
+      sd_queue_high_water = used;
+    }
+  }
+  k_spin_unlock(&sd_queue_lock, key);
+
+  if (dropped) {
     if (sd_queue_drop_count % 50 == 1) {
       LOG_WRN("sd_card_queue_data(): queue full, dropped packet (total drops=%u)", sd_queue_drop_count);
     }
+  } else {
+    k_sem_give(&sd_data_sem);
   }
 }
 
@@ -122,22 +135,14 @@ void sd_card_queue_data(uint8_t *data, uint16_t size) {
  * sd_card_write_thread() -- session_file/sd_buffer are single-owner, no
  * locking needed.
  *
- * `final`=false (the mid-stream case, from sd_accumulate() below) writes
- * only the largest whole number of SD_SECTOR_SIZE sectors currently
- * buffered, and carries the sub-sector remainder forward instead of
- * discarding it. This matters because sd_accumulate() flushes as soon as
- * the next packet wouldn't fit -- e.g. pure EXG streaming (211B packets)
- * flushes at 8018B, not the full 8192B SD_WRITE_BUFFER_SIZE -- so an
- * unrounded flush shifts the file's sector alignment on nearly every
- * flush. That forces FatFs's f_write() to peel off a lone 1-sector CMD24
- * before the aligned CMD25 remainder on almost every write, regardless of
- * the session header being sector-aligned (that only fixes the *first*
- * flush) -- confirmed via logic analyzer capture on 2026-09-17.
- *
- * `final`=true (session close) writes everything, including the sub-sector
- * tail, since no further writes follow it and nothing is left to align. */
-static void sd_flush_buffer(bool final) {
-  size_t flush_len = final ? sd_buffer_pos : (sd_buffer_pos / SD_SECTOR_SIZE) * SD_SECTOR_SIZE;
+ * Mid-session it is called only when sd_buffer is full, i.e. a whole number
+ * of sectors: with the sector-sized session header, every write stays
+ * sector-aligned, so FatFs's f_write() issues one continuous CMD25 instead
+ * of peeling off a lone 1-sector CMD24 first (seen on a logic analyzer
+ * capture on 2026-09-17 when flushes were not whole sectors). At session
+ * close it writes the remaining tail. */
+static void sd_flush_buffer(void) {
+  size_t flush_len = sd_buffer_pos;
   if (flush_len == 0) {
     return;
   }
@@ -157,27 +162,27 @@ static void sd_flush_buffer(bool final) {
   if (sd_write_count % SD_STATS_LOG_EVERY_N == 0) {
     LOG_INF("SD write stats over %u writes: avg=%uus max=%uus queue_high_water=%u/%u drops=%u",
             sd_write_count, (unsigned)(sd_write_sum_us / sd_write_count), sd_write_max_us,
-            sd_queue_high_water, SD_SEND_QUEUE_SIZE, sd_queue_drop_count);
+            sd_queue_high_water, SD_SEND_QUEUE_BYTES, sd_queue_drop_count);
   }
 
-  size_t leftover = sd_buffer_pos - flush_len;
-  if (leftover > 0) {
-    memmove(sd_buffer, sd_buffer + flush_len, leftover);
-  }
-  sd_buffer_pos = leftover;
+  sd_buffer_pos = 0;
 }
 
-/* Copies one packet into sd_buffer, flushing first if it wouldn't fit. */
-static void sd_accumulate(const sd_packet_t *packet) {
-  if (sd_buffer_pos + packet->size > sizeof(sd_buffer)) {
-    sd_flush_buffer(false);
-  }
-  memcpy(&sd_buffer[sd_buffer_pos], packet->data, packet->size);
-  sd_buffer_pos += packet->size;
-
-  if (sd_buffer_pos >= sizeof(sd_buffer)) {
-    sd_flush_buffer(false);
-  }
+/* Moves everything queued into sd_buffer, writing it out each time it is
+ * full. With `keep` false the data is discarded instead (no session open). */
+static void sd_drain_queue(bool keep) {
+  uint32_t n;
+  do {
+    if (keep) {
+      n = ring_buf_get(&sd_send_ring, &sd_buffer[sd_buffer_pos], sizeof(sd_buffer) - sd_buffer_pos);
+      sd_buffer_pos += n;
+      if (sd_buffer_pos == sizeof(sd_buffer)) {
+        sd_flush_buffer();
+      }
+    } else {
+      n = ring_buf_get(&sd_send_ring, NULL, SD_SEND_QUEUE_BYTES);
+    }
+  } while (n > 0);
 }
 
 
@@ -192,24 +197,18 @@ static void sd_card_write_thread(void *arg1, void *arg2, void *arg3) {
   k_sem_take(&sd_card_start_sem, K_FOREVER);
 
   while (1) {
-    sd_packet_t sd_packet;
     /* Bounded wait, not K_FOREVER: the flush-request check below still has
      * to run promptly even when no new packet has arrived. */
-    int ret = k_msgq_get(&sd_send_msgq, &sd_packet, K_MSEC(20));
-    if (ret == 0 && session_file_open) {
-      sd_accumulate(&sd_packet);
-    }
+    k_sem_take(&sd_data_sem, K_MSEC(20));
+    sd_drain_queue(session_file_open);
 
     if (k_sem_take(&sd_flush_request_sem, K_NO_WAIT) == 0) {
       sd_fs_lock();
 
       /* Drain whatever's still queued before closing -- packets enqueued
        * right before the stream stopped must not be lost. */
-      sd_packet_t remaining;
-      while (k_msgq_get(&sd_send_msgq, &remaining, K_NO_WAIT) == 0) {
-        sd_accumulate(&remaining);
-      }
-      sd_flush_buffer(true);
+      sd_drain_queue(true);
+      sd_flush_buffer();
 
       fs_close(&session_file);
       session_file_open = false;

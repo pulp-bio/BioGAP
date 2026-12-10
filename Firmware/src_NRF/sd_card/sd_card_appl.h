@@ -56,10 +56,8 @@
  * f_write() peels off a lone 1-sector CMD24 before the aligned CMD25
  * remainder on nearly every write, instead of one continuous multi-sector
  * CMD25. Confirmed via logic analyzer capture on 2026-09-17; padding the
- * header alone was NOT sufficient, since sd_accumulate() flushes as soon as
- * the next packet wouldn't fit (e.g. 8018B for pure EXG streaming, not the
- * full 8192B SD_WRITE_BUFFER_SIZE), which reshifts the alignment on nearly
- * every flush after the first. */
+ * header alone was not sufficient while flushes were not whole sectors. Now
+ * every mid-session flush is a full SD_WRITE_BUFFER_SIZE. */
 #define SD_SECTOR_SIZE 512
 
 /* Session file header is padded to one SD sector so the first
@@ -68,21 +66,9 @@
  * files back. */
 #define SD_SESSION_HEADER_SIZE SD_SECTOR_SIZE
 
-/* Not yet profiled against real fs_write() latency -- start generous and
- * watch queue_high_water in sd_card_appl.c's periodic "SD write stats" log
- * under real multi-sensor load, then size this down once the actual worst
- * case (write stall vs. combined producer rate) is known. */
-#define SD_SEND_QUEUE_SIZE 64
-
-/**
- * @brief SD packet structure for variable-size packet support
- *
- * Allows receiving packets of different sizes through the same queue (different sensors).
- */
-typedef struct {
-  uint16_t size;                              // Actual size of data in this packet
-  uint8_t data[SD_PCKT_MAX_SIZE];              // Packet data buffer
-} sd_packet_t;
+/* Bytes buffered between the producers and the SD write thread. Watch
+ * queue_high_water in the periodic "SD write stats" log under load. */
+#define SD_SEND_QUEUE_BYTES CONFIG_SD_QUEUE_BYTES
 
 /**
  * @brief Runtime shield/transport selection: SD-direct vs. WiFi/SD relay.
