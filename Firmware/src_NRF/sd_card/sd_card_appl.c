@@ -64,12 +64,19 @@ static struct k_spinlock sd_queue_lock;
 K_SEM_DEFINE(sd_data_sem, 0, 1);
 
 /* Session-stop handshake with the write thread: sd_card_session_stop()
- * gives sd_flush_request_sem and waits (bounded) on sd_flush_done_sem, so
- * the thread that actually owns session_file/sd_buffer is the only one
- * that ever touches them, even though the stop request comes from whatever
- * thread is running handle_connectivity_command(). */
+ * gives sd_flush_request_sem and returns, so the thread that actually owns
+ * session_file/sd_buffer is the only one that ever touches them, even though
+ * the stop request comes from whatever thread is running
+ * handle_connectivity_command(). sd_session_closing is true until the write
+ * thread has closed the file and found the next file name; it is cleared
+ * before sd_flush_done_sem is given, which only a new sd_card_session_start()
+ * waits for. */
 K_SEM_DEFINE(sd_flush_request_sem, 0, 1);
 K_SEM_DEFINE(sd_flush_done_sem, 0, 1);
+static volatile bool sd_session_closing = false;
+/* The name search takes ~0.3 ms per session file on the card, so ~3 s at
+ * SD_MAX_SESSIONS. */
+#define SD_CLOSE_TIMEOUT K_SECONDS(5)
 
 /* How many streaming commands are concurrently active. The session file
  * opens when this goes 0->1 and closes when it goes 1->0, so e.g.
@@ -226,6 +233,7 @@ static void sd_card_write_thread(void *arg1, void *arg2, void *arg3) {
         LOG_ERR("Failed to pre-compute next session filename: %d", fret);
       }
 
+      sd_session_closing = false;
       k_sem_give(&sd_flush_done_sem);
 
 #if defined(CONFIG_SD_SESSION_VERIFY)
@@ -242,6 +250,10 @@ K_THREAD_DEFINE(sd_card_thread_id, SD_CARD_THREAD_SIZE, sd_card_write_thread, NU
                 0, 0);
 
 int sd_card_session_start(void) {
+  if (sd_session_closing && k_sem_take(&sd_flush_done_sem, SD_CLOSE_TIMEOUT) != 0) {
+    LOG_ERR("sd_card_session_start(): previous session not closed within 5s, not recording");
+    return -EBUSY;
+  }
   if (session_file_open) {
     return 0;
   }
@@ -276,16 +288,15 @@ int sd_card_session_start(void) {
 }
 
 void sd_card_session_stop(void) {
-  if (!session_file_open) {
+  /* A repeated stop must not leave a second request behind: it would close
+   * the next session. */
+  if (!session_file_open || sd_session_closing) {
     return;
   }
 
+  k_sem_reset(&sd_flush_done_sem);
+  sd_session_closing = true;
   k_sem_give(&sd_flush_request_sem);
-  int ret = k_sem_take(&sd_flush_done_sem, K_NO_WAIT);
-  if (ret != 0) {
-    LOG_ERR("sd_card_session_stop(): write thread did not confirm flush within 2s");
-  }
-    LOG_INF("=========SD session stop complete============");
 }
 
 #if defined(CONFIG_NRF_SD)

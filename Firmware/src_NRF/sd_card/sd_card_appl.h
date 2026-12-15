@@ -97,19 +97,20 @@ void sd_card_queue_data(uint8_t *data, uint16_t size);
  * @brief Open a new session file (session_file_name, pre-computed by
  * sd_card_init() or the previous sd_card_session_stop()) and start
  * accepting data for it. Idempotent -- a no-op if a session is already
- * open. Normally called via sd_card_stream_started(), not directly.
+ * open. Waits (bounded, 5s) if the previous session is still being closed.
+ * Normally called via sd_card_stream_started(), not directly.
  *
  * @return 0 on success, negative errno on failure.
  */
 int sd_card_session_start(void);
 
 /**
- * @brief Flush whatever's still buffered (including anything left in the
- * queue), close the session file, and pre-compute the next session's
- * filename so it's ready for the next sd_card_session_start(). Idempotent
- * -- a no-op if no session is open. Blocks (bounded, 2s) until the write
- * thread confirms the flush is done. Normally called via
- * sd_card_stream_stopped(), not directly.
+ * @brief Ask the write thread to flush whatever's still buffered (including
+ * anything left in the queue), close the session file, and pre-compute the
+ * next session's filename so it's ready for the next
+ * sd_card_session_start(). Returns without waiting for it. Idempotent -- a
+ * no-op if no session is open or it is already being closed. Normally called
+ * via sd_card_stream_stopped(), not directly.
  */
 void sd_card_session_stop(void);
 
