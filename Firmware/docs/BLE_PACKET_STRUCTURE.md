@@ -126,7 +126,7 @@ sample; the mechanism differs because of how each sensor delivers data):
 | IMU | captured directly when the first sample is read |
 | MIC | one DMA block = one packet, so block-arrival time is back-dated by (N−1)/fs |
 | PPG | INTB (FIFO-batch-ready) time back-dated by (N−1)/fs |
-| WULPUS | frame-acquisition time, captured in the SPI thread when `HOST_DATA_RDY` fires (not at BLE-forward time, so ring-buffer queueing does not skew it) |
+| WULPUS | frame-acquisition time, captured when `HOST_DATA_RDY` fires (not at BLE-forward time, so ring-buffer queueing does not skew it) |
 
 For the block/FIFO sensors (MIC, PPG) the first-sample instant is not directly
 observable, so it is estimated by back-dating from the batch-ready time assuming
@@ -281,7 +281,7 @@ frame = 4 BLE packets** with headers `0x10, 0x11, 0x12, 0x13`.
 The header/counter/timestamp prefix (bytes 0-6) is **identical in structure to the
 ExG/MIC/PPG packets**. The nRF5340 writes a per-frame **counter** (increments once
 per ultrasound frame, resets each streaming session) and a **µs timestamp**
-(captured once per frame at acquisition, in the SPI thread when `HOST_DATA_RDY`
+(captured once per frame at acquisition, when `HOST_DATA_RDY`
 fires) and **mirrors the same values into all four chunks** of the frame — so the receiver
 can read them from any chunk (the GUI reads them from the 4th, `0x13`). The
 201-byte SPI payload follows at byte 7; bytes 208-210 stay zero.
