@@ -39,8 +39,10 @@
 #include <ff.h>
 #include <string.h>
 #include <zephyr/drivers/hwinfo.h>
+#include <zephyr/drivers/sdhc.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sd/sd_spec.h>
 #include <zephyr/storage/disk_access.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
@@ -328,6 +330,38 @@ static uint8_t card_lock(const struct reply *r) {
   return status;
 }
 
+/* After a failed card read: a workaround for Zephyr's SPI SD host (sdhc_spi,
+ * NCS v2.6). It sends no CMD12 when a read command itself fails, and on the
+ * bench one bad data CRC was followed by minutes of failed reads, until a reset.
+ * CMD12 ends a read the card may still be in; CMD13 checks the card is ready
+ * again (no error bits, the check Zephyr's sdmmc_read_status() makes). Call
+ * with the card locked. */
+static void card_recover(void) {
+  const struct device *sdhc = DEVICE_DT_GET(DT_NODELABEL(sdhc0));
+
+  for (int attempt = 0; attempt < 3; attempt++) {
+    struct sdhc_command stop = {
+      .opcode = SD_STOP_TRANSMISSION,
+      .response_type = SD_RSP_TYPE_R1b | SD_SPI_RSP_TYPE_R1b,
+      .timeout_ms = 1000,
+    };
+    struct sdhc_command status = {
+      .opcode = SD_SEND_STATUS,
+      .response_type = SD_RSP_TYPE_R1 | SD_SPI_RSP_TYPE_R2,
+      .timeout_ms = CONFIG_SD_CMD_TIMEOUT,
+    };
+
+    (void)sdhc_request(sdhc, &stop, NULL);
+    for (int ms = 0; ms < 200 && sdhc_card_busy(sdhc) == 1; ms++) {
+      k_msleep(1);
+    }
+    if (sdhc_request(sdhc, &status, NULL) == 0 && status.response[0] == 0) {
+      return;
+    }
+  }
+  LOG_ERR("Card not ready after a read error");
+}
+
 /* Name field (u8 length, bytes) -> path in the root folder */
 static bool parse_name(const uint8_t *d, size_t len, char *path) {
   size_t n = (len > 0) ? d[0] : 0;
@@ -570,6 +604,9 @@ static uint8_t op_read(const uint8_t *d, size_t len, struct reply *r) {
     /* Up to the next block boundary of the file, so that FatFs reads whole
      * sectors directly into the block */
     status = status_from_fatfs(f_read(&file, r->block, MIN(left, BLOCK_SIZE - (uint32_t)(offset % BLOCK_SIZE)), &n));
+    if (status == ST_IO_ERROR) {
+      card_recover();
+    }
     sd_fs_unlock();
     if (status == ST_OK && n == 0) {
       status = ST_IO_ERROR;
