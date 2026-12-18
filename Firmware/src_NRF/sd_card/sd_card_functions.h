@@ -67,8 +67,9 @@ extern struct k_sem sd_card_start_sem;
  * touching the card. */
 extern bool sd_init_success;
 
-/* True while a session file is open for writing, i.e. between
- * sd_card_session_start() and sd_card_session_stop() (sd_card_appl.h). */
+/* True while a session file is open for writing, i.e. from
+ * sd_card_session_start() until the write thread has closed the file after
+ * sd_card_session_stop() (sd_card_appl.h). */
 extern bool session_file_open;
 extern struct fs_file_t session_file;
 

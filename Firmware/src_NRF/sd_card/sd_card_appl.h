@@ -47,7 +47,7 @@
 #define SD_CARD_THREAD_SIZE 8192
 #define SD_CARD_THREAD_PRIORITY 5    // same priority as BLE send thread
 #define SD_PCKT_MAX_SIZE 850         // Maximum size of a packet (WULPUS is the largest)
-#define SD_WRITE_BUFFER_SIZE 8192    // Accumulation buffer flushed to fs_write() once full
+#define SD_WRITE_BUFFER_SIZE CONFIG_SD_WRITE_BUFFER_SIZE // Bytes per fs_write()
 
 /* SD card sector size (confirmed via disk_access_ioctl(DISK_IOCTL_GET_SECTOR_SIZE)
  * at mount time). Every fs_write() call must land on a whole number of
@@ -56,10 +56,8 @@
  * f_write() peels off a lone 1-sector CMD24 before the aligned CMD25
  * remainder on nearly every write, instead of one continuous multi-sector
  * CMD25. Confirmed via logic analyzer capture on 2026-09-17; padding the
- * header alone was NOT sufficient, since sd_accumulate() flushes as soon as
- * the next packet wouldn't fit (e.g. 8018B for pure EXG streaming, not the
- * full 8192B SD_WRITE_BUFFER_SIZE), which reshifts the alignment on nearly
- * every flush after the first. */
+ * header alone was not sufficient while flushes were not whole sectors. Now
+ * every mid-session flush is a full SD_WRITE_BUFFER_SIZE. */
 #define SD_SECTOR_SIZE 512
 
 /* Session file header is padded to one SD sector so the first
@@ -68,21 +66,9 @@
  * files back. */
 #define SD_SESSION_HEADER_SIZE SD_SECTOR_SIZE
 
-/* Not yet profiled against real fs_write() latency -- start generous and
- * watch queue_high_water in sd_card_appl.c's periodic "SD write stats" log
- * under real multi-sensor load, then size this down once the actual worst
- * case (write stall vs. combined producer rate) is known. */
-#define SD_SEND_QUEUE_SIZE 64
-
-/**
- * @brief SD packet structure for variable-size packet support
- *
- * Allows receiving packets of different sizes through the same queue (different sensors).
- */
-typedef struct {
-  uint16_t size;                              // Actual size of data in this packet
-  uint8_t data[SD_PCKT_MAX_SIZE];              // Packet data buffer
-} sd_packet_t;
+/* Bytes buffered between the producers and the SD write thread. Watch
+ * queue_high_water in the periodic "SD write stats" log under load. */
+#define SD_SEND_QUEUE_BYTES CONFIG_SD_QUEUE_BYTES
 
 /**
  * @brief Runtime shield/transport selection: SD-direct vs. WiFi/SD relay.
@@ -111,19 +97,20 @@ void sd_card_queue_data(uint8_t *data, uint16_t size);
  * @brief Open a new session file (session_file_name, pre-computed by
  * sd_card_init() or the previous sd_card_session_stop()) and start
  * accepting data for it. Idempotent -- a no-op if a session is already
- * open. Normally called via sd_card_stream_started(), not directly.
+ * open. Waits (bounded, 5s) if the previous session is still being closed.
+ * Normally called via sd_card_stream_started(), not directly.
  *
  * @return 0 on success, negative errno on failure.
  */
 int sd_card_session_start(void);
 
 /**
- * @brief Flush whatever's still buffered (including anything left in the
- * queue), close the session file, and pre-compute the next session's
- * filename so it's ready for the next sd_card_session_start(). Idempotent
- * -- a no-op if no session is open. Blocks (bounded, 2s) until the write
- * thread confirms the flush is done. Normally called via
- * sd_card_stream_stopped(), not directly.
+ * @brief Ask the write thread to flush whatever's still buffered (including
+ * anything left in the queue), close the session file, and pre-compute the
+ * next session's filename so it's ready for the next
+ * sd_card_session_start(). Returns without waiting for it. Idempotent -- a
+ * no-op if no session is open or it is already being closed. Normally called
+ * via sd_card_stream_stopped(), not directly.
  */
 void sd_card_session_stop(void);
 
