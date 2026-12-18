@@ -56,6 +56,19 @@ config SENSOR_EMG
 	  (START_EMG_STREAMING), and simultaneous EEG+EMG streaming is
 	  rejected at runtime (shared ADS1298 pair and VA1 rail).
 
+config EMG_READ_METAIRQ_ALL_RATES
+	bool "EMG: read at a meta-IRQ priority at 500 SPS and 1 kSPS too"
+	depends on SENSOR_EMG
+	default y
+	help
+	  The EMG read loop runs at a meta-IRQ priority at 2 kSPS. With this
+	  option it does so at 500 SPS and 1 kSPS as well, so the read no longer
+	  waits behind the WULPUS SPI thread and cooperative work, which loses
+	  conversions while WULPUS streams. Caveat: without
+	  WULPUS_HW_TRIGGERED_READ, WULPUS loses frames at 400 fps with this
+	  option (older shield firmware stops until a power cycle). Disable it
+	  to get the previous behaviour (EMG_THREAD_PRIORITY below 2 kSPS).
+
 config SENSOR_EEG
 	bool "EEG sensor"
 	default n
@@ -85,6 +98,23 @@ config SENSOR_WULPUS
 
 	  Protocol: 4 × 201-byte SPI transfers per US frame, forwarded as
 	  four BLE NUS notifications (202 + 201 + 201 + 201 bytes).
+
+config WULPUS_HW_TRIGGERED_READ
+	bool "WULPUS: start each frame read in hardware (DPPI)"
+	depends on SENSOR_WULPUS && NRFX_GPIOTE && NRFX_DPPI
+	default y if !SENSOR_PPG_NEW && !WI_FI
+	help
+	  The HOST_DATA_RDY edge starts the SPI transfer of a US frame and
+	  drives CS through DPPI and GPIOTE, and the transfer's END event
+	  releases CS; the SPIM interrupt only queues the next ring-buffer
+	  slot. The MSP430 waits, with no timeout, until its frame has been
+	  read; this way the read no longer waits for a thread to run. Uses
+	  one more GPIOTE channel (CS) and two DPPI channels.
+
+	  The default image then uses all 8 GPIOTE channels: reset button,
+	  PMIC interrupt, ADS1298 A and B DRDY, IMU, WULPUS DATA_RDY and CS,
+	  SENSE. Off by default with SENSOR_PPG_NEW (INTB) and WI_FI (ESP
+	  DRDY), which need a channel of their own.
 
 config SENSOR_PPG_NEW
 	bool "Multi-sensor MAXM86161 PPG via TCA9548A I2C MUX"
